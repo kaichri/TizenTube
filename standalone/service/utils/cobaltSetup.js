@@ -1,10 +1,20 @@
 const { writeFileSync, readFileSync, existsSync, statSync, mkdirSync, readdirSync } = require('fs');
 const { pki, md, asn1 } = require('node-forge');
 const { createHash } = require('crypto');
-const { join } = require('path');
+const { join, dirname } = require('path');
+const runtimeConfig = require('./runtimeConfig.js');
 const ogPath = '/usr/apps/com.samsung.tv.cobalt/content/app/cobalt/content';
 const oldTizenPath = '/usr/apps/com.samsung.tv.cobalt/content/data';
-const newPath = '/home/owner/share/tizentube-content';
+const newPath = runtimeConfig.contentDir;
+
+function ensureDir(dir) {
+    if (existsSync(dir)) return;
+    const parent = dirname(dir);
+    if (parent && parent !== dir && !existsSync(parent)) {
+        ensureDir(parent);
+    }
+    mkdirSync(dir);
+}
 
 function copyRecursiveSync(src, dest) {
     const exists = existsSync(src);
@@ -13,7 +23,7 @@ function copyRecursiveSync(src, dest) {
 
     if (isDirectory) {
         if (!existsSync(dest)) {
-            mkdirSync(dest);
+            ensureDir(dest);
         }
         readdirSync(src).forEach(function (childItemName) {
             copyRecursiveSync(join(src, childItemName), join(dest, childItemName));
@@ -25,7 +35,7 @@ function copyRecursiveSync(src, dest) {
 
 function copyCobaltContent() {
     const pathToUse = existsSync(ogPath) ? ogPath : (existsSync(oldTizenPath) ? oldTizenPath : null);
-    if (!existsSync(pathToUse)) return false;
+    if (!pathToUse || !existsSync(pathToUse)) return false;
     try {
         if (existsSync(newPath)) return true;
         copyRecursiveSync(pathToUse, newPath);
@@ -37,17 +47,22 @@ function copyCobaltContent() {
 
 function createX509Certificate() {
     try {
-        if (existsSync('/home/owner/share/tizentube-ca.crt') && existsSync('/home/owner/share/tizentube-ca.key')) {
-            return pki.certificateFromPem(readFileSync('/home/owner/share/tizentube-ca.crt', 'utf8'));
+        const caCertPath = runtimeConfig.caCertPath;
+        const caKeyPath = runtimeConfig.caKeyPath;
+        ensureDir(dirname(caCertPath));
+        if (existsSync(caCertPath) && existsSync(caKeyPath)) {
+            return pki.certificateFromPem(readFileSync(caCertPath, 'utf8'));
         }
         const keys = pki.rsa.generateKeyPair(2048);
         const caCert = pki.createCertificate();
 
         caCert.publicKey = keys.publicKey;
         caCert.serialNumber = '01';
-        caCert.validity.notBefore = new Date();
-        caCert.validity.notAfter = new Date();
-        caCert.validity.notAfter.setFullYear(caCert.validity.notBefore.getFullYear() + 10);
+        const now = new Date();
+        // Guard against 1970 clock before NTP sync on cold boot (Issue #771)
+        const notBefore = now.getUTCFullYear() < 2024 ? new Date('2024-01-01T00:00:00Z') : now;
+        caCert.validity.notBefore = notBefore;
+        caCert.validity.notAfter = new Date(notBefore.getTime() + 10 * 365 * 24 * 60 * 60 * 1000);
 
         const attrs = [
             { name: 'commonName', value: 'TizenTube Proxy CA' }
@@ -67,8 +82,8 @@ function createX509Certificate() {
         const caPemCert = pki.certificateToPem(caCert);
         const caPemPrivateKey = pki.privateKeyToPem(keys.privateKey);
 
-        writeFileSync('/home/owner/share/tizentube-ca.crt', caPemCert);
-        writeFileSync('/home/owner/share/tizentube-ca.key', caPemPrivateKey);
+        writeFileSync(caCertPath, caPemCert);
+        writeFileSync(caKeyPath, caPemPrivateKey);
         return caCert;
     } catch (err) {
         return false;
