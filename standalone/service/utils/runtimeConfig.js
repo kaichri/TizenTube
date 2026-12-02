@@ -7,6 +7,7 @@ const path = require('path');
 // ports and /home/owner/share paths so the protected production installation is never touched.
 const DEFAULT_CONFIG = {
     profile: 'prod',
+    releaseTag: '2.1.1-S90F-T10-r1',
     mitmPort: 8101,
     reversePort: 8100,
     enableReverseProxyOnCobalt: true,

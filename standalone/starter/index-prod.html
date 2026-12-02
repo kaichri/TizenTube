@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>TizenTube</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0f0f0f; color: #fff; font-family: Roboto, Arial, sans-serif; }
+  #main { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; }
+  h1 { font-size: 72px; margin: 0; font-weight: 500; }
+  @keyframes indeterminate-bar {
+    0% { left: 0%; width: 0; }
+    50% { left: 0%; width: 100%; }
+    100% { left: 100%; width: 0; }
+  }
+  .progress-container { position: relative; width: 320px; height: 4px; margin-top: 36px; background-color: rgba(255, 255, 255, 0.2); border-radius: 2px; overflow: hidden; }
+  .progress-bar { position: absolute; top: 0; left: 0; height: 100%; background-color: #ff0000; animation: indeterminate-bar 1.5s cubic-bezier(0.4, 0, 0.2, 1) infinite; }
+  #status { font-size: 26px; color: #aaa; margin-top: 28px; text-align: center; max-width: 1400px; white-space: pre-line; }
+</style>
+<script type="text/javascript" src="$WEBAPIS/webapis/webapis.js"></script>
+<script type="text/javascript" src="starter-config.js"></script>
+</head>
+<body>
+<div id="main">
+  <h1>TizenTube</h1>
+  <div class="progress-container"><div class="progress-bar"></div></div>
+  <div id="status">Starting…</div>
+</div>
+<script>
+"use strict";
+var CFG = window.TIZENTUBE_STARTER_CONFIG || {
+  serviceSuffix: "ProxyService",
+  targetAppId: "xvvl3S1TT1.TizenTubeStandalone",
+  probePort: 8100,
+  selfCloseDelayMs: 5000,
+  timeoutMs: 30000,
+  retryStartMs: 5000
+};
+
+var pkgId = tizen.application.getCurrentApplication().appInfo.packageId;
+var SERVICE = pkgId + "." + CFG.serviceSuffix;
+var statusEl = document.getElementById("status");
+var busy = false;
+var svc = null; // Keep wrt:service instance referenced while page runs (Tizen 10 GC rule)
+var closeTimer = null;
+
+function status(t) { statusEl.textContent = t; }
+
+function withTimeout(p, ms) {
+  return new Promise(function (resolve, reject) {
+    var timer = setTimeout(function () { reject(new Error("timeout")); }, ms);
+    p.then(function (v) { clearTimeout(timer); resolve(v); }, function (e) { clearTimeout(timer); reject(e); });
+  });
+}
+
+function discoverTvIps() {
+  var ips = [];
+  function add(ip) {
+    if (ip && /^\d{1,3}(\.\d{1,3}){3}$/.test(ip) && ip !== "0.0.0.0" && ips.indexOf(ip) === -1) {
+      ips.push(ip);
+    }
+  }
+  try {
+    if (window.webapis && webapis.network && typeof webapis.network.getIp === "function") {
+      add(webapis.network.getIp());
+    }
+  } catch (e) {}
+  return new Promise(function (resolve) {
+    var props = ["WIFI_NETWORK", "ETHERNET_NETWORK"];
+    var pending = props.length;
+    if (!window.tizen || !tizen.systeminfo || typeof tizen.systeminfo.getPropertyValue !== "function") {
+      return resolve(ips);
+    }
+    props.forEach(function (prop) {
+      try {
+        tizen.systeminfo.getPropertyValue(prop, function (info) {
+          if (info && info.ipAddress) add(info.ipAddress);
+          if (--pending === 0) resolve(ips);
+        }, function () {
+          if (--pending === 0) resolve(ips);
+        });
+      } catch (e) {
+        if (--pending === 0) resolve(ips);
+      }
+    });
+  });
+}
+
+function probeHost(host, port) {
+  var url = "http://" + host + ":" + port + "/__tizentube/ping?t=" + Date.now();
+  return withTimeout(fetch(url, { cache: "no-store" }), 1500)
+    .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return host; });
+}
+
+function findReachableProxy(tvIps) {
+  var hosts = ["127.0.0.1", "127.0.0.2"].concat(tvIps);
+  var i = 0;
+  function next() {
+    if (i >= hosts.length) return Promise.resolve(null);
+    var h = hosts[i++];
+    return probeHost(h, CFG.probePort).then(function (okHost) { return okHost; }, next);
+  }
+  return next();
+}
+
+function wrtReady() {
+  return new Promise(function (resolve) {
+    if (window.__wrtDone) return resolve();
+    var timer = setTimeout(resolve, 3000);
+    window.addEventListener("wrt-ready", function () { clearTimeout(timer); resolve(); });
+  });
+}
+
+function startViaAppControl(id) {
+  return new Promise(function (resolve, reject) {
+    try {
+      tizen.application.launchAppControl(
+        new tizen.ApplicationControl("http://tizen.org/appcontrol/operation/service"),
+        id,
+        function () { resolve(); },
+        function (e) { reject(new Error(e.name + " " + e.message)); }
+      );
+    } catch (e) { reject(e); }
+  });
+}
+
+// Start service via wrt:service on Tizen 9/10; never call svc.stop()
+function askForService() {
+  if (!window.__wrtService) return startViaAppControl(SERVICE);
+  return withTimeout(Promise.resolve().then(function () {
+    svc = svc || new window.__wrtService(SERVICE);
+    return svc.start();
+  }), 15000);
+}
+
+function openTizenTube() {
+  status("Opening TizenTube…");
+  tizen.application.launch(CFG.targetAppId, function () {
+    busy = false;
+    closeTimer = setTimeout(function () {
+      try { tizen.application.getCurrentApplication().exit(); } catch (e) {}
+    }, CFG.selfCloseDelayMs);
+  }, function (e) {
+    busy = false;
+    status("Could not open TizenTube: " + e.message + "\nPress OK to retry.");
+  });
+}
+
+function waitForProxy(tvIps, startedAt, lastAsk) {
+  findReachableProxy(tvIps).then(function (h) {
+    if (h) return openTizenTube();
+    var now = Date.now(), elapsed = now - startedAt;
+    if (elapsed > CFG.timeoutMs) {
+      busy = false;
+      status("TizenTube service did not answer.\nPress OK to retry or Back to exit.");
+      return;
+    }
+    if (now - lastAsk >= CFG.retryStartMs) {
+      lastAsk = now;
+      askForService().catch(function () {});
+    }
+    status("Starting TizenTube service… " + Math.round(elapsed / 1000) + " s");
+    setTimeout(function () { waitForProxy(tvIps, startedAt, lastAsk); }, 600);
+  });
+}
+
+function start() {
+  if (closeTimer) { clearTimeout(closeTimer); closeTimer = null; }
+  if (busy) return;
+  busy = true;
+  status("Starting…");
+  discoverTvIps().then(function (tvIps) {
+    return findReachableProxy(tvIps).then(function (h) {
+      if (h) return openTizenTube();
+      return wrtReady().then(function () {
+        askForService().catch(function () {});
+        waitForProxy(tvIps, Date.now(), Date.now());
+      });
+    });
+  });
+}
+
+document.addEventListener("keydown", function (e) {
+  if (e.keyCode === 13) start();
+  else if (e.keyCode === 10009) tizen.application.getCurrentApplication().exit();
+});
+document.addEventListener("visibilitychange", function () {
+  if (!document.hidden) start();
+});
+
+start();
+</script>
+<script type="module">
+try {
+  const m = await import("wrt:service");
+  window.__wrtService = m.Service || (m.default && m.default.Service) || null;
+} catch (e) {}
+window.__wrtDone = true;
+window.dispatchEvent(new Event("wrt-ready"));
+</script>
+</body>
+</html>
