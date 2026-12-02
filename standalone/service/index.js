@@ -31,8 +31,33 @@ const serviceStats = {
     addressChanges: 0,
     reverseRequests: 0,
     blockedClients: 0,
-    blockedUpstreamHosts: 0
+    blockedUpstreamHosts: 0,
+    recentRequests: []
 };
+
+function recordRevReq(method, reqPath, status, detail) {
+    serviceStats.recentRequests.push({
+        ts: new Date().toISOString(),
+        method: method,
+        path: String(reqPath || '').split('?')[0].slice(0, 80),
+        status: status,
+        detail: detail || ''
+    });
+    if (serviceStats.recentRequests.length > 30) {
+        serviceStats.recentRequests.shift();
+    }
+}
+
+const COBALT_REVERSE_CSP = [
+    "default-src * data: blob: 'unsafe-inline' 'unsafe-eval'",
+    "script-src * https://cdn.jsdelivr.net https://sponsor.ajay.app data: blob: 'unsafe-inline' 'unsafe-eval'",
+    "style-src * data: blob: 'unsafe-inline'",
+    "img-src * https://dearrow-thumb.ajay.app data: blob:",
+    "media-src * data: blob:",
+    "connect-src * https://cdn.jsdelivr.net https://sponsor.ajay.app https://dearrow-thumb.ajay.app ws: wss:",
+    "font-src * data:",
+    "h5vcc-location-src *"
+].join('; ');
 
 const ALLOWED_BYPASS_SUFFIXES = [
     '.youtube.com',
@@ -281,8 +306,11 @@ app.all('*', (req, res) => {
             }
 
             res.setHeader('Access-Control-Allow-Origin', '*');
+            // Cobalt strictly requires a Content-Security-Policy header on HTTP documents
+            res.setHeader('Content-Security-Policy', COBALT_REVERSE_CSP);
 
             const contentType = response.headers.get('content-type') || '';
+            recordRevReq(req.method, req.url, response.status, contentType.split(';')[0]);
 
             if (contentType.indexOf('text/html') !== -1 ||
                 contentType.indexOf('application/json') !== -1 ||
@@ -295,20 +323,33 @@ app.all('*', (req, res) => {
                             /<meta\b[^>]*http-equiv\s*=\s*["']Content-Security-Policy(?:-Report-Only)?["'][^>]*>/gi,
                             ''
                         );
-                        text += `<script src="https://cdn.jsdelivr.net/npm/@foxreis/tizentube/dist/userScript.js?ver=${Date.now()}"></script>`;
+                        const injectTag = `<script src="https://cdn.jsdelivr.net/npm/@foxreis/tizentube/dist/userScript.js?ver=${Date.now()}"></script>`;
+                        // Cobalt drops scripts appended past </html>; always inject inside <body>
+                        text = text.indexOf('</body>') !== -1
+                            ? text.replace('</body>', injectTag + '</body>')
+                            : (text + injectTag);
                     }
 
                     const proxyPrefix = `${activeOrigin}/cors-bypass/`;
                     const escapedPrefix = proxyPrefix.replace(/\//g, '\\/');
 
+                    // SABR streaming URL rewrite for Cobalt 25 playback
+                    text = text.replace(
+                        /"serverAbrStreamingUrl":"(https:\\?\/\\?\/[^"]+)"/g,
+                        (m, rawUrl) => {
+                            const isEsc = rawUrl.indexOf('\\/') !== -1;
+                            return `"serverAbrStreamingUrl":"${isEsc ? escapedPrefix : proxyPrefix}${rawUrl}"`;
+                        }
+                    );
+
                     text = text.replace(/https:\/\/([a-zA-Z0-9-.]+)\.googlevideo\.com/g, `${proxyPrefix}https://$1.googlevideo.com`);
                     text = text.replace(/https:\\\/\\\/([a-zA-Z0-9-.]+)\.googlevideo\.com/g, `${escapedPrefix}https:\\/\\/$1.googlevideo.com`);
                     text = text.replace(/"\/\/([a-zA-Z0-9-.]+)\.googlevideo\.com/g, `"${proxyPrefix}https://$1.googlevideo.com`);
 
-                    text = text.replace(/https:\/\/www\.gstatic\.com/g, `${proxyPrefix}https://www.gstatic.com`);
-                    text = text.replace(/http:\/\/www\.gstatic\.com/g, `${proxyPrefix}https://www.gstatic.com`);
-                    text = text.replace(/"\/\/www\.gstatic\.com/g, `"${proxyPrefix}https://www.gstatic.com`);
-                    text = text.replace(/\(\/\/www\.gstatic\.com/g, `(${proxyPrefix}https://www.gstatic.com`);
+                    text = text.replace(/https:\/\/(www|fonts)\.gstatic\.com/g, `${proxyPrefix}https://$1.gstatic.com`);
+                    text = text.replace(/http:\/\/(www|fonts)\.gstatic\.com/g, `${proxyPrefix}https://$1.gstatic.com`);
+                    text = text.replace(/"\/\/(www|fonts)\.gstatic\.com/g, `"${proxyPrefix}https://$1.gstatic.com`);
+                    text = text.replace(/\(\/\/(www|fonts)\.gstatic\.com/g, `(${proxyPrefix}https://$1.gstatic.com`);
 
                     text = text.replace(/https:\/\/yt3\.ggpht\.com/g, `${proxyPrefix}https://yt3.ggpht.com`);
 
@@ -356,6 +397,7 @@ app.all('*', (req, res) => {
             }
         })
         .catch((error) => {
+            recordRevReq(req.method, req.url, 500, error && error.message ? error.message.slice(0, 80) : 'error');
             console.error(`Proxy Error for [${targetUrl}]: ${error}`);
             if (!res.headersSent) {
                 res.status(500).send('Proxy Connection Broken');
