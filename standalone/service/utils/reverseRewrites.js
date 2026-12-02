@@ -221,8 +221,8 @@ function rewriteReverseProxyText(text, reqUrl, activeOrigin) {
             text = pagePatchTag + text;
         }
 
-        // Inject TizenTube userscript inside <body> (Cobalt drops tags appended past </html>)
-        const userScriptTag = '<script src="https://cdn.jsdelivr.net/npm/@foxreis/tizentube/dist/userScript.js?ver=' +
+        // Inject TizenTube userscript same-origin inside <body> (Cobalt drops tags appended past </html>)
+        const userScriptTag = '<script src="' + activeOrigin + '/__tizentube/userScript.js?ver=' +
             Date.now() +
             '" onload="window.__tizentubePageLog&&window.__tizentubePageLog(\'userscript: loaded\')" ' +
             'onerror="window.__tizentubePageLog&&window.__tizentubePageLog(\'userscript: load-error\')"></script>';

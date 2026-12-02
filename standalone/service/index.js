@@ -218,6 +218,45 @@ app.use((req, res, next) => {
     next();
 });
 
+const USERSCRIPT_UPSTREAM_URL = 'https://cdn.jsdelivr.net/npm/@foxreis/tizentube/dist/userScript.js';
+const USERSCRIPT_CACHE_TTL_MS = 10 * 60 * 1000;
+const userScriptCache = { code: null, fetchedAt: 0 };
+
+app.get('/__tizentube/userScript.js', (req, res) => {
+    const remoteAddr = req.socket && req.socket.remoteAddress;
+    if (runtimeConfig.strictClientLockdown && !netAddr.isLocalClient(remoteAddr)) {
+        serviceStats.blockedClients += 1;
+        return res.status(403).send('Forbidden');
+    }
+    const now = Date.now();
+    if (userScriptCache.code && (now - userScriptCache.fetchedAt) < USERSCRIPT_CACHE_TTL_MS) {
+        recordRevReq('GET', '/__tizentube/userScript.js', 200, 'application/javascript (cached)');
+        res.setHeader('Cache-Control', 'no-store');
+        return res.type('application/javascript').send(userScriptCache.code);
+    }
+    fetch(USERSCRIPT_UPSTREAM_URL + '?ver=' + now, { agent: httpsAgent })
+        .then((upstreamRes) => {
+            if (!upstreamRes.ok) throw new Error('HTTP ' + upstreamRes.status);
+            return upstreamRes.text();
+        })
+        .then((code) => {
+            userScriptCache.code = code;
+            userScriptCache.fetchedAt = Date.now();
+            recordRevReq('GET', '/__tizentube/userScript.js', 200, 'application/javascript (' + code.length + 'b)');
+            res.setHeader('Cache-Control', 'no-store');
+            res.type('application/javascript').send(code);
+        })
+        .catch((err) => {
+            if (userScriptCache.code) {
+                recordRevReq('GET', '/__tizentube/userScript.js', 200, 'application/javascript (stale-cache)');
+                return res.type('application/javascript').send(userScriptCache.code);
+            }
+            const msg = err && err.message ? err.message : String(err);
+            recordRevReq('GET', '/__tizentube/userScript.js', 502, msg.slice(0, 80));
+            res.status(502).type('application/javascript').send('console.error("TizenTube userScript fetch failed: ' + msg.replace(/"/g, '\\"') + '");');
+        });
+});
+
 app.post('/__tizentube/page-log', (req, res) => {
     const remoteAddr = req.socket && req.socket.remoteAddress;
     if (runtimeConfig.strictClientLockdown && !netAddr.isLocalClient(remoteAddr)) {

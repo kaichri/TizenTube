@@ -70,7 +70,7 @@ test('reverseRewrites injects page-origin & network patch cleanly without corrup
     const bodyOpenIdx = outHtml.indexOf('<body class="tv">');
     const patchIdx = outHtml.indexOf('__TIZENTUBE_PAGE_PATCHED__');
     const kabukiIdx = outHtml.indexOf('id="kabuki"');
-    const userScriptIdx = outHtml.indexOf('userScript.js?ver=');
+    const userScriptIdx = outHtml.indexOf('http://192.0.2.10:8100/__tizentube/userScript.js?ver=');
     const bodyCloseIdx = outHtml.indexOf('</body>');
     assert.ok(patchIdx > bodyOpenIdx && patchIdx < kabukiIdx, 'Page patch must execute BEFORE kabuki');
     assert.ok(userScriptIdx > kabukiIdx && userScriptIdx < bodyCloseIdx, 'userScript must be injected inside <body>');
