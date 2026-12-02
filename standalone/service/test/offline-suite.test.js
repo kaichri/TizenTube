@@ -13,17 +13,30 @@ const test = require('node:test');
 const serviceRoot = path.resolve(__dirname, '..');
 const distIndex = path.join(serviceRoot, 'dist', 'index.js');
 
-function httpGet(host, port, reqPath) {
+function httpReq(host, port, reqPath, options) {
+    const opts = options || {};
     return new Promise((resolve, reject) => {
-        const req = http.request({ host, port, path: reqPath, method: 'GET', timeout: 3000 }, res => {
+        const req = http.request({
+            host,
+            port,
+            path: reqPath,
+            method: opts.method || 'GET',
+            headers: opts.headers || {},
+            timeout: 3000
+        }, res => {
             const chunks = [];
             res.on('data', c => chunks.push(c));
             res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }));
         });
         req.on('error', reject);
         req.on('timeout', () => req.destroy(new Error('timeout')));
+        if (opts.body) req.write(opts.body);
         req.end();
     });
+}
+
+function httpGet(host, port, reqPath) {
+    return httpReq(host, port, reqPath, { method: 'GET' });
 }
 
 test('dist/index.js exists and starts with CommonJS compatibility banner', () => {
@@ -35,31 +48,107 @@ test('dist/index.js exists and starts with CommonJS compatibility banner', () =>
     assert.match(head, /typeof exports === 'undefined'/);
 });
 
-test('reverseRewrites never double-prefixes serverAbrStreamingUrl or googlevideo URLs and rewrites attestation', () => {
+test('reverseRewrites injects page-origin & network patch cleanly without corrupting JS bundles', () => {
     const rev = require(path.join(serviceRoot, 'utils', 'reverseRewrites.js'));
-    const playerJson = JSON.stringify({
-        streamingData: {
-            serverAbrStreamingUrl: 'https://rr1---sn-abc.googlevideo.com/videoplayback?id=1',
-            formats: [
-                { url: 'https://rr2---sn-xyz.googlevideo.com/videoplayback?id=2' },
-                { url: 'https://redirector.googlevideo.com/videoplayback?id=3' }
-            ]
-        },
-        attestation: 'https://jnn-pa.googleapis.com/$rpc/test and https://www.google.com/js/th/abc.js'
-    });
-    const out = rev.rewriteReverseProxyText(playerJson, '/youtubei/v1/player', 'http://192.0.2.10:8100', '192.0.2.10');
-    assert.ok(!out.includes('/cors-bypass/http://192.0.2.10:8100/cors-bypass/'), 'Must NEVER double-prefix /cors-bypass/!');
-    assert.ok(out.includes('"serverAbrStreamingUrl":"http://192.0.2.10:8100/cors-bypass/https://rr1---sn-abc.googlevideo.com/videoplayback?id=1"'));
-    assert.ok(out.includes('http://192.0.2.10:8100/cors-bypass/https://rr2---sn-xyz.googlevideo.com/videoplayback?id=2'));
-    assert.ok(out.includes('http://192.0.2.10:8100/cors-bypass/https://redirector.googlevideo.com/videoplayback?id=3'));
-    assert.ok(out.includes('http://192.0.2.10:8100/cors-bypass/https://jnn-pa.googleapis.com/$rpc/test'));
-    assert.ok(out.includes('http://192.0.2.10:8100/cors-bypass/https://www.google.com/js/th/abc.js'));
 
-    const tvHtml = '<html><body><script>{"INNERTUBE_CONTEXT_CLIENT_NAME":85}</script></body></html>';
-    const outHtml = rev.rewriteReverseProxyText(tvHtml, '/tv?env_hideWatermark=true', 'http://192.0.2.10:8100', '192.0.2.10');
-    assert.ok(outHtml.includes('"INNERTUBE_HOST_OVERRIDE":"http://192.0.2.10:8100"'));
-    assert.ok(outHtml.includes('userScript.js?ver=') && outHtml.indexOf('userScript.js') < outHtml.indexOf('</body>'));
+    // 1. JS & player JSON must NOT be mutated destructively (no this.scheme="http", no double /cors-bypass/)
+    const playerJs = 'var a={};this.scheme="https";var u="https://rr1---sn-abc.googlevideo.com/videoplayback?id=1";var f="https://fonts.gstatic.com/s/roboto.ttf";';
+    const outJs = rev.rewriteReverseProxyText(playerJs, '/s/_/kabuki/_/js/base.js', 'http://192.0.2.10:8100');
+    assert.ok(outJs.includes('this.scheme="https"'), 'Must NOT mutate this.scheme in JS bundles');
+    assert.ok(outJs.includes('https://rr1---sn-abc.googlevideo.com/videoplayback?id=1'), 'googlevideo URLs are routed at runtime by originRewrite');
+    assert.ok(outJs.includes('http://192.0.2.10:8100/cors-bypass/https://fonts.gstatic.com/s/roboto.ttf'), 'Static gstatic font URL rewritten once');
+    assert.ok(!outJs.includes('/cors-bypass/http://192.0.2.10:8100/cors-bypass/'), 'Must NEVER double-prefix /cors-bypass/');
+
+    // Re-running rewriteStaticHosts must be idempotent
+    const outJs2 = rev.rewriteStaticHosts(outJs, 'http://192.0.2.10:8100');
+    assert.strictEqual(outJs2, outJs, 'rewriteStaticHosts must be idempotent');
+
+    // 2. /tv HTML injects page patch right after <body> and userScript before </body>
+    const tvHtml = '<html><head><meta http-equiv="Content-Security-Policy" content="default-src none"></head><body class="tv"><script id="kabuki"></script></body></html>';
+    const outHtml = rev.rewriteReverseProxyText(tvHtml, '/tv?env_hideWatermark=true', 'http://192.0.2.10:8100');
+    assert.ok(!outHtml.includes('http-equiv="Content-Security-Policy"'), 'Meta CSP stripped on /tv');
+    const bodyOpenIdx = outHtml.indexOf('<body class="tv">');
+    const patchIdx = outHtml.indexOf('__TIZENTUBE_PAGE_PATCHED__');
+    const kabukiIdx = outHtml.indexOf('id="kabuki"');
+    const userScriptIdx = outHtml.indexOf('userScript.js?ver=');
+    const bodyCloseIdx = outHtml.indexOf('</body>');
+    assert.ok(patchIdx > bodyOpenIdx && patchIdx < kabukiIdx, 'Page patch must execute BEFORE kabuki');
+    assert.ok(userScriptIdx > kabukiIdx && userScriptIdx < bodyCloseIdx, 'userScript must be injected inside <body>');
     assert.strictEqual(rev.upgradeGoogleScheme('http://rr1.googlevideo.com/test'), 'https://rr1.googlevideo.com/test');
+
+    // 3. Execute buildPagePatchScript in a simulated Cobalt window with configurable location
+    const patchCode = rev.buildPagePatchScript('http://192.0.2.10:8100');
+    let currentHref = 'http://192.0.2.10:8100/tv?env_hideWatermark=true';
+    const fakeLocation = {
+        protocol: 'http:',
+        origin: 'http://192.0.2.10:8100',
+        host: '192.0.2.10:8100',
+        hostname: '192.0.2.10',
+        port: '8100',
+        assign: (u) => { currentHref = u; },
+        replace: (u) => { currentHref = u; }
+    };
+    Object.defineProperty(fakeLocation, 'href', {
+        configurable: true,
+        enumerable: true,
+        get: () => currentHref,
+        set: (v) => { currentHref = v; }
+    });
+    const openedUrls = [];
+    function FakeXHR() {}
+    FakeXHR.prototype.open = function (method, url) { openedUrls.push({ method, url }); };
+    FakeXHR.prototype.setRequestHeader = function () {};
+    FakeXHR.prototype.send = function () {};
+    function FakeScript() {}
+    Object.defineProperty(FakeScript.prototype, 'src', {
+        configurable: true,
+        enumerable: true,
+        get() { return this._src; },
+        set(v) { this._src = v; }
+    });
+    const fetchCalls = [];
+    const win = {
+        location: fakeLocation,
+        XMLHttpRequest: FakeXHR,
+        HTMLScriptElement: FakeScript,
+        navigator: { userAgent: 'Cobalt/25.lts' },
+        fetch: (u) => { fetchCalls.push(u); return Promise.resolve(); },
+        addEventListener: () => {}
+    };
+    win.window = win;
+    vm.runInNewContext(patchCode, win);
+
+    // Verify pageOrigin spoofing for BotGuard/PO-token attestation
+    assert.strictEqual(win.location.origin, 'https://www.youtube.com');
+    assert.strictEqual(win.location.hostname, 'www.youtube.com');
+    assert.strictEqual(win.location.protocol, 'https:');
+    assert.strictEqual(win.location.href, 'https://www.youtube.com/tv?env_hideWatermark=true');
+
+    // Verify navigation maps back to real TV LAN origin
+    win.location.replace('https://www.youtube.com/tv#/watch?v=abc');
+    assert.strictEqual(currentHref, 'http://192.0.2.10:8100/tv#/watch?v=abc');
+
+    // Verify runtime fetch / XHR / script.src redirection & idempotency
+    const gvid = 'https://rr1---sn-abc.googlevideo.com/videoplayback?id=1';
+    const expectedGvid = 'http://192.0.2.10:8100/cors-bypass/' + gvid;
+    assert.strictEqual(win.__tizentubeRedirectUrl(gvid), expectedGvid);
+    assert.strictEqual(win.__tizentubeRedirectUrl(expectedGvid), expectedGvid, 'redirectUrl must never double-prefix');
+    assert.strictEqual(
+        win.__tizentubeRedirectUrl('https://jnn-pa.googleapis.com/$rpc/google.internal.waa.v1.Waa/GenerateIT'),
+        'http://192.0.2.10:8100/cors-bypass/https://jnn-pa.googleapis.com/$rpc/google.internal.waa.v1.Waa/GenerateIT'
+    );
+    assert.strictEqual(
+        win.__tizentubeRedirectUrl('https://www.youtube.com/youtubei/v1/player?key=1'),
+        'http://192.0.2.10:8100/youtubei/v1/player?key=1'
+    );
+    win.fetch(gvid);
+    assert.strictEqual(fetchCalls[0], expectedGvid);
+    const x = new FakeXHR();
+    x.open('POST', gvid);
+    assert.strictEqual(openedUrls[openedUrls.length - 1].url, expectedGvid);
+    const s = new FakeScript();
+    s.src = '//www.google.com/js/th/test.js';
+    assert.strictEqual(s.src, 'http://192.0.2.10:8100/cors-bypass/https://www.google.com/js/th/test.js');
 });
 
 test('bootPage generates valid Cobalt CSP and candidate origins dynamically', () => {
@@ -257,6 +346,40 @@ test('dist/index.js evaluates cleanly in Node 20 vm wrapper without CommonJS glo
         assert.strictEqual(prepData2.ok, true);
         assert.strictEqual(prepData2.ipChanged, false);
         assert.strictEqual(prepData2.prepareCount, 2);
+
+        // 7. Verify 302 /tv redirect includes Cobalt Content-Security-Policy header
+        const tvRedir = await httpReq('127.0.0.1', 28202, '/tv', { method: 'GET' });
+        assert.strictEqual(tvRedir.status, 302);
+        assert.strictEqual(tvRedir.headers.location, '/tv?env_hideWatermark=true');
+        assert.ok(tvRedir.headers['content-security-policy'], '302 /tv redirect MUST include Content-Security-Policy for Cobalt');
+
+        // 8. Verify credentialed CORS (exact Origin echo + Access-Control-Allow-Credentials: true, never '*')
+        const corsOrigin = 'http://192.0.2.20:28202';
+        const preflight = await httpReq('127.0.0.1', 28202, '/cors-bypass/https://rr1---sn-abc.googlevideo.com/videoplayback', {
+            method: 'OPTIONS',
+            headers: {
+                'Origin': corsOrigin,
+                'Access-Control-Request-Method': 'POST',
+                'Access-Control-Request-Headers': 'content-type, range, x-goog-authuser'
+            }
+        });
+        assert.strictEqual(preflight.status, 200);
+        assert.strictEqual(preflight.headers['access-control-allow-origin'], corsOrigin);
+        assert.strictEqual(preflight.headers['access-control-allow-credentials'], 'true');
+        assert.strictEqual(preflight.headers['access-control-allow-headers'], 'content-type, range, x-goog-authuser');
+
+        // 9. Verify /__tizentube/page-log stores diagnostic entries visible in /__tizentube/diag
+        const logRes = await httpReq('127.0.0.1', 28202, '/__tizentube/page-log', {
+            method: 'POST',
+            headers: { 'Content-Type': 'text/plain', 'Origin': corsOrigin },
+            body: 'boot-patch: test-ok'
+        });
+        assert.strictEqual(logRes.status, 204);
+        assert.strictEqual(logRes.headers['access-control-allow-origin'], corsOrigin);
+        assert.strictEqual(logRes.headers['access-control-allow-credentials'], 'true');
+        const diagRes = await httpGet('127.0.0.1', 28202, '/__tizentube/diag');
+        const diagJson = JSON.parse(diagRes.body);
+        assert.ok(diagJson.stats.pageLogs.some(l => l.msg === 'boot-patch: test-ok'));
 
         const mitmPing = await httpGet('127.0.0.1', 28201, '/__tizentube/ping');
         assert.strictEqual(mitmPing.status, 200);

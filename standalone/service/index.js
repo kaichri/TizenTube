@@ -5,6 +5,8 @@
 const express = require('express');
 const app = express();
 const dns = require('dns');
+const http = require('http');
+const https = require('https');
 const fetch = require('node-fetch');
 const cobaltSetup = require('./utils/cobaltSetup.js');
 const startMitmServer = require('./utils/cobaltProxyServer.js');
@@ -24,6 +26,20 @@ try {
     // Ignore on older Node versions
 }
 
+// Keep-Alive agents without idle socket timeouts so paused SABR/media streams are never cut
+const AGENT_OPTIONS = { keepAlive: true, keepAliveMsecs: 15000, maxSockets: 64 };
+const httpsAgent = new https.Agent(AGENT_OPTIONS);
+const httpAgent = new http.Agent(AGENT_OPTIONS);
+
+function agentForUrl(targetUrl) {
+    return String(targetUrl).indexOf('https:') === 0 ? httpsAgent : httpAgent;
+}
+
+function dropPooledSockets() {
+    try { httpsAgent.destroy(); } catch (e) {}
+    try { httpAgent.destroy(); } catch (e) {}
+}
+
 const PORT = runtimeConfig.reversePort;
 const startedAt = Date.now();
 const serviceStats = {
@@ -37,31 +53,63 @@ const serviceStats = {
     reverseRequests: 0,
     blockedClients: 0,
     blockedUpstreamHosts: 0,
+    mediaRequests: 0,
+    mediaProtection: [],
+    pageLogs: [],
     recentRequests: []
 };
 
-function recordRevReq(method, reqPath, status, detail) {
-    serviceStats.recentRequests.push({
+function recordRevReq(method, reqPath, status, detail, rangeHdr, contentRangeHdr) {
+    const entry = {
         ts: new Date().toISOString(),
         method: method,
-        path: String(reqPath || '').split('?')[0].slice(0, 80),
+        path: String(reqPath || '').split('?')[0].slice(0, 100),
         status: status,
         detail: detail || ''
-    });
-    if (serviceStats.recentRequests.length > 30) {
+    };
+    if (rangeHdr) entry.range = String(rangeHdr).slice(0, 48);
+    if (contentRangeHdr) entry.contentRange = String(contentRangeHdr).slice(0, 48);
+    serviceStats.recentRequests.push(entry);
+    if (serviceStats.recentRequests.length > 60) {
         serviceStats.recentRequests.shift();
     }
 }
 
+function recordPageLog(line) {
+    serviceStats.pageLogs.push({
+        ts: new Date().toISOString(),
+        msg: String(line || '').slice(0, 300)
+    });
+    if (serviceStats.pageLogs.length > 40) {
+        serviceStats.pageLogs.shift();
+    }
+}
+
+// Observe googlevideo UMP STREAM_PROTECTION_STATUS (part 58, field 1 varint: 1=ok, 2=pending, 3=required)
+const PROTECTION_LABELS = { 1: 'ok', 2: 'pending', 3: 'required (attestation refused)' };
+function watchMediaProtection(targetUrl, bodyStream) {
+    if (!bodyStream || String(targetUrl).indexOf('/videoplayback') === -1) return;
+    bodyStream.once('data', function (chunk) {
+        if (!chunk || chunk.length < 4) return;
+        if (chunk[0] === 58 && chunk[1] < 128 && chunk[2] === 0x08) {
+            const code = chunk[3];
+            const itagMatch = /[?&]itag=(\d+)/.exec(targetUrl);
+            const label = (itagMatch ? ('itag ' + itagMatch[1]) : 'SABR') + ': ' + (PROTECTION_LABELS[code] || ('code ' + code));
+            serviceStats.mediaProtection.push({ ts: new Date().toISOString(), status: label });
+            if (serviceStats.mediaProtection.length > 20) serviceStats.mediaProtection.shift();
+        }
+    });
+}
+
+// Cobalt-proven wide CSP applied to EVERY response (including 302 redirects)
 const COBALT_REVERSE_CSP = [
     "default-src * data: blob: 'unsafe-inline' 'unsafe-eval'",
-    "script-src * https://cdn.jsdelivr.net https://sponsor.ajay.app data: blob: 'unsafe-inline' 'unsafe-eval'",
-    "style-src * data: blob: 'unsafe-inline'",
-    "img-src * https://dearrow-thumb.ajay.app data: blob:",
+    "img-src * data: blob:",
     "media-src * data: blob:",
-    "connect-src * https://cdn.jsdelivr.net https://sponsor.ajay.app https://dearrow-thumb.ajay.app ws: wss:",
-    "font-src * data:",
-    "h5vcc-location-src *"
+    "script-src * data: blob: 'unsafe-inline' 'unsafe-eval'",
+    "style-src * data: blob: 'unsafe-inline'",
+    "connect-src *",
+    "font-src * data:"
 ].join('; ');
 
 const ALLOWED_BYPASS_SUFFIXES = [
@@ -78,8 +126,7 @@ const ALLOWED_BYPASS_EXACT = new Set([
     'youtu.be',
     'cdn.jsdelivr.net',
     'sponsor.ajay.app',
-    'dearrow-thumb.ajay.app',
-    'sponsor.ajay.app'
+    'dearrow-thumb.ajay.app'
 ]);
 
 function isAllowedBypassHost(hostname) {
@@ -113,6 +160,17 @@ function resolveRequestHost(req) {
     };
 }
 
+// Credentialed requests (cookies / auth headers) are REJECTED by Cobalt when ACAO is '*'.
+// Echo the exact Origin header and set Access-Control-Allow-Credentials: true whenever Origin is sent.
+function applyCorsHeaders(req, res) {
+    const asked = req.headers && req.headers.origin;
+    res.setHeader('Access-Control-Allow-Origin', asked || '*');
+    if (asked) {
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
+        res.setHeader('Vary', 'Origin');
+    }
+}
+
 function refreshBootPage(forceFresh) {
     if (forceFresh) {
         netAddr.invalidateCache();
@@ -124,6 +182,7 @@ function refreshBootPage(forceFresh) {
     if (prevKey && newKey && prevKey !== newKey) {
         serviceStats.addressChanges += 1;
         ipChanged = true;
+        dropPooledSockets();
     }
     serviceStats.lastKnownLanIps = freshLanIps.slice();
     const res = bootPage.writeBootPage({ lanIps: freshLanIps, port: PORT });
@@ -144,14 +203,35 @@ function refreshBootPage(forceFresh) {
     };
 }
 
+// Set Cobalt CSP and credential-safe CORS headers on EVERY response (including 302 redirects & preflights)
 app.use((req, res, next) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, PUT, PATCH, DELETE');
-    res.setHeader('Access-Control-Allow-Headers', '*');
+    res.setHeader('Content-Security-Policy', COBALT_REVERSE_CSP);
+    applyCorsHeaders(req, res);
+
     if (req.method === 'OPTIONS') {
+        res.setHeader('Vary', 'Origin, Access-Control-Request-Headers');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, PUT, PATCH, DELETE');
+        res.setHeader('Access-Control-Allow-Headers', (req.headers && req.headers['access-control-request-headers']) || '*');
+        res.setHeader('Access-Control-Max-Age', '86400');
         return res.status(200).end();
     }
     next();
+});
+
+app.post('/__tizentube/page-log', (req, res) => {
+    const remoteAddr = req.socket && req.socket.remoteAddress;
+    if (runtimeConfig.strictClientLockdown && !netAddr.isLocalClient(remoteAddr)) {
+        serviceStats.blockedClients += 1;
+        return res.status(403).end();
+    }
+    let body = '';
+    req.on('data', (chunk) => {
+        if (body.length < 512) body += chunk.toString('utf8');
+    });
+    req.on('end', () => {
+        if (body) recordPageLog(body);
+        res.status(204).end();
+    });
 });
 
 app.get('/__tizentube/ping', (req, res) => {
@@ -180,7 +260,8 @@ app.get('/__tizentube/ping', (req, res) => {
         lastBootWrite: serviceStats.lastBootWrite,
         prepareCount: serviceStats.prepareCount,
         addressChanges: serviceStats.addressChanges,
-        reverseRequests: serviceStats.reverseRequests
+        reverseRequests: serviceStats.reverseRequests,
+        mediaRequests: serviceStats.mediaRequests
     });
 });
 
@@ -294,13 +375,14 @@ app.all('*', (req, res) => {
     const activeOrigin = `http://${active.hostPort}`;
     const activeHostOnly = active.host;
 
-    // Suppress YouTube non-official-origin watermark on /tv
+    // Suppress YouTube non-official-origin watermark on /tv (CSP header is already set by middleware)
     if (!isCorsBypass && req.path === '/tv' && req.url.indexOf('env_hideWatermark=') === -1) {
         const sep = req.url.indexOf('?') === -1 ? '?' : '&';
         return res.redirect(302, req.url + sep + 'env_hideWatermark=true');
     }
 
     let targetUrl;
+    let targetHostname = 'www.youtube.com';
     if (isCorsBypass) {
         const rawTarget = req.url.substring('/cors-bypass/'.length);
         targetUrl = reverseRewrites.upgradeGoogleScheme(
@@ -308,7 +390,8 @@ app.all('*', (req, res) => {
         );
         try {
             const parsedBypass = URL.parse(targetUrl);
-            if (!isAllowedBypassHost(parsedBypass.hostname)) {
+            targetHostname = (parsedBypass.hostname || '').toLowerCase();
+            if (!isAllowedBypassHost(targetHostname)) {
                 serviceStats.blockedUpstreamHosts += 1;
                 return res.status(403).send('Upstream host not permitted');
             }
@@ -319,9 +402,14 @@ app.all('*', (req, res) => {
         targetUrl = `https://www.youtube.com${req.url}`;
     }
 
+    if (targetHostname.indexOf('googlevideo.com') !== -1) {
+        serviceStats.mediaRequests += 1;
+    }
+
     const headers = {};
     for (const key in req.headers) {
         if (Object.prototype.hasOwnProperty.call(req.headers, key)) {
+            if (key === 'proxy-connection') continue;
             if (key === 'cookie') {
                 headers[key] = req.headers[key]
                     .replace(/__LocalSecure-/g, '__Secure-')
@@ -343,102 +431,124 @@ app.all('*', (req, res) => {
     if (headers['referer']) {
         headers['referer'] = 'https://www.youtube.com/tv';
     }
-
     headers['accept-encoding'] = 'gzip, deflate';
+
+    res.on('error', () => {
+        try { res.destroy(); } catch (e) {}
+    });
 
     const hasBody = ['POST', 'PUT', 'PATCH'].indexOf(req.method) !== -1;
     const fetchOptions = {
         method: req.method,
         headers: headers,
         body: hasBody ? req : undefined,
-        redirect: 'manual'
+        redirect: 'manual',
+        agent: agentForUrl(targetUrl)
     };
+
+    const reqRange = req.headers && req.headers.range;
 
     fetch(targetUrl, fetchOptions)
         .then((response) => {
-            if (req.method === 'OPTIONS') {
-                res.status(200);
-            } else {
-                res.status(response.status);
-            }
+            res.status(response.status);
+
+            const skipHeaders = [
+                'content-encoding',
+                'content-length',
+                'transfer-encoding',
+                'content-security-policy',
+                'content-security-policy-report-only',
+                'alt-svc',
+                'access-control-allow-origin',
+                'access-control-allow-credentials'
+            ];
 
             const headerKeys = response.headers.raw();
             for (const key in headerKeys) {
-                if (Object.prototype.hasOwnProperty.call(headerKeys, key)) {
-                    const lowerKey = key.toLowerCase();
-                    const skipHeaders = ['content-encoding', 'content-length', 'transfer-encoding', 'content-security-policy', 'content-security-policy-report-only', 'alt-svc'];
-                    if (isCorsBypass) skipHeaders.push('access-control-allow-origin');
+                if (!Object.prototype.hasOwnProperty.call(headerKeys, key)) continue;
+                const lowerKey = key.toLowerCase();
+                if (skipHeaders.indexOf(lowerKey) !== -1) continue;
 
-                    if (skipHeaders.indexOf(lowerKey) !== -1) continue;
-
-                    const value = response.headers.get(key);
-                    if (lowerKey === 'set-cookie') {
-                        const rawCookies = headerKeys[key];
-                        if (Array.isArray(rawCookies)) {
-                            const modifiedCookies = rawCookies.map(cookieStr => {
-                                return cookieStr
-                                    .replace(/^__Secure-/i, '__LocalSecure-')
-                                    .replace(/^__Host-/i, '__LocalHost-')
-                                    .replace(/Domain=[^;]+/i, `Domain=${activeHostOnly}`)
-                                    .replace(/;\s*Secure/i, '')
-                                    .replace(/;\s*SameSite=None/i, '')
-                                    .replace(/;\s*;/g, ';')
-                                    .replace(/;\s*$/, '');
-                            });
-                            res.setHeader('Set-Cookie', modifiedCookies);
-                            continue;
-                        }
-                    }
-
-                    if (lowerKey === 'location' && value && isCorsBypass && /^https?:\/\//i.test(value)) {
-                        res.setHeader('Location', `${activeOrigin}/cors-bypass/${value}`);
+                const value = response.headers.get(key);
+                if (lowerKey === 'set-cookie') {
+                    const rawCookies = headerKeys[key];
+                    if (Array.isArray(rawCookies)) {
+                        const modifiedCookies = rawCookies.map(cookieStr => {
+                            return cookieStr
+                                .replace(/^__Secure-/i, '__LocalSecure-')
+                                .replace(/^__Host-/i, '__LocalHost-')
+                                .replace(/Domain=[^;]+/i, `Domain=${activeHostOnly}`)
+                                .replace(/;\s*Secure/i, '')
+                                .replace(/;\s*SameSite=None/i, '')
+                                .replace(/;\s*;/g, ';')
+                                .replace(/;\s*$/, '');
+                        });
+                        res.setHeader('Set-Cookie', modifiedCookies);
                         continue;
                     }
-
-                    res.setHeader(key, value);
                 }
+
+                // Keep SABR / googlevideo 3xx redirects inside /cors-bypass/
+                if (lowerKey === 'location' && value && isCorsBypass && /^https?:\/\//i.test(value)) {
+                    res.setHeader('Location', `${activeOrigin}/cors-bypass/${value}`);
+                    continue;
+                }
+
+                res.setHeader(key, value);
             }
 
-            res.setHeader('Access-Control-Allow-Origin', '*');
-            // Cobalt strictly requires a Content-Security-Policy header on HTTP documents
+            applyCorsHeaders(req, res);
             res.setHeader('Content-Security-Policy', COBALT_REVERSE_CSP);
 
             const contentType = response.headers.get('content-type') || '';
-            recordRevReq(req.method, req.url, response.status, contentType.split(';')[0]);
+            const contentRange = response.headers.get('content-range') || '';
+            recordRevReq(req.method, req.url, response.status, contentType.split(';')[0], reqRange, contentRange);
 
-            if (contentType.indexOf('text/html') !== -1 ||
+            const isTextual = contentType.indexOf('text/html') !== -1 ||
                 contentType.indexOf('application/json') !== -1 ||
                 contentType.indexOf('javascript') !== -1 ||
-                contentType.indexOf('text/css') !== -1) {
+                contentType.indexOf('text/css') !== -1;
 
+            if (isTextual) {
                 return response.text().then((text) => {
                     const rewritten = reverseRewrites.rewriteReverseProxyText(
                         text,
                         req.url,
-                        activeOrigin,
-                        activeHostOnly
+                        activeOrigin
                     );
                     res.send(rewritten);
                 });
-            } else {
-                if (response.body) {
-                    res.on('close', () => {
-                        if (typeof response.body.destroy === 'function') response.body.destroy();
-                    });
-                    response.body.on('error', () => {
-                        if (!res.writableEnded) res.destroy();
-                    });
-                    response.body.pipe(res);
-                } else {
-                    res.end();
-                }
             }
+
+            if (!response.body) {
+                return res.end();
+            }
+
+            const dropped = { yes: false };
+            res.on('close', () => {
+                dropped.yes = true;
+                if (typeof response.body.destroy === 'function') {
+                    response.body.destroy();
+                } else if (typeof response.body.unpipe === 'function') {
+                    response.body.unpipe();
+                    response.body.resume();
+                }
+            });
+            response.body.on('error', () => {
+                if (!dropped.yes && !res.writableEnded) {
+                    try { res.destroy(); } catch (e) {}
+                }
+            });
+            watchMediaProtection(targetUrl, response.body);
+            return response.body.pipe(res);
         })
         .catch((error) => {
-            recordRevReq(req.method, req.url, 500, error && error.message ? error.message.slice(0, 80) : 'error');
+            recordRevReq(req.method, req.url, 500, error && error.message ? error.message.slice(0, 80) : 'error', reqRange, '');
             console.error(`Proxy Error for [${targetUrl}]: ${error}`);
             if (!res.headersSent) {
                 res.status(500).send('Proxy Connection Broken');
+            } else {
+                try { res.destroy(); } catch (e) {}
             }
         });
 });
