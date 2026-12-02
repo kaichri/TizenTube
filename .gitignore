@@ -1,6 +1,36 @@
-packets/
+# Dependencies & build outputs
 node_modules/
-*.wgt
 dist/
-.sign
+transpiled/
+build/
+release/
+packets/
+.staging/
+.staging-release/
 package-lock.json
+
+# Packaged widgets & signatures (never commit personally signed WGTs)
+*.wgt
+.sign
+author-signature.xml
+signature*.xml
+
+# Certificates, private keys, and secrets (never commit!)
+*.p12
+*.pfx
+*.pem
+*.key
+*.crt
+*.cer
+*.jks
+*.dpapi
+profiles.xml
+SamsungCertificate/
+
+# Local runtime overrides, diagnostics, and backups
+runtime-config.json
+backups/
+*.log
+*.bak
+.DS_Store
+Thumbs.db

@@ -1,13 +1,14 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<widget xmlns:tizen="http://tizen.org/ns/widgets" xmlns="http://www.w3.org/ns/widgets" id="http://local/tizentubestarter" version="1.0.0" viewmodes="maximized">
+<widget xmlns:tizen="http://tizen.org/ns/widgets" xmlns="http://www.w3.org/ns/widgets" id="https://tizentube.app/starter" version="2.1.1" viewmodes="maximized">
     <access origin="*" subdomains="true"></access>
     <tizen:allow-navigation href="*"/>
-    <tizen:application id="TTExpStr01.TizenTubeExpStarter" package="TTExpStr01" required_version="3.0"/>
+    <tizen:application id="xvvl3S1TTL.TizenTubeStarter" package="xvvl3S1TTL" required_version="3.0"/>
+    <author href="https://tizentube.app">Reis Can (Tizen 10 S90F Fork)</author>
     <content src="index.html"/>
     <feature name="http://tizen.org/feature/screen.size.all"/>
     <feature name="http://tizen.org/feature/web.service"/>
-    <icon src="icon.png"/>
-    <name>TizenTube Exp Starter</name>
+    <icon src="icon.png" width="1024" height="1024"/>
+    <name>TizenTube</name>
     <tizen:privilege name="http://tizen.org/privilege/internet"/>
     <tizen:privilege name="http://developer.samsung.com/privilege/network.public"/>
     <tizen:privilege name="http://tizen.org/privilege/unlimitedstorage"/>
@@ -15,10 +16,10 @@
     <tizen:privilege name="http://tizen.org/privilege/application.info"/>
     <tizen:privilege name="http://tizen.org/privilege/systeminfo"/>
     <tizen:profile name="tv-samsung"/>
-    <tizen:service id="TTExpStr01.ExpProxyService" auto-restart="true" on-boot="true">
+    <tizen:service id="xvvl3S1TTL.ProxyService" auto-restart="true" on-boot="true">
         <tizen:content src="service/dist/index.js"/>
-        <tizen:name>ExpProxyService</tizen:name>
-        <tizen:description>Experimental TizenTube proxy service started via wrt:service</tizen:description>
+        <tizen:name>ProxyService</tizen:name>
+        <tizen:description>TizenTube Tizen 10 Proxy Service</tizen:description>
     </tizen:service>
     <tizen:setting screen-orientation="landscape" context-menu="enable" background-support="enable" encryption="disable" install-location="auto" hwkey-event="enable"/>
 </widget>

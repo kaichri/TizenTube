@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>TizenTube Starter</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0f0f0f; color: #fff; font-family: Roboto, Arial, sans-serif; }
+  #main { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 32px; box-sizing: border-box; }
+  h1 { font-size: 64px; margin: 0; }
+  #badge { font-size: 20px; color: #64b5f6; margin-top: 8px; }
+  #status { font-size: 30px; color: #ddd; margin-top: 24px; text-align: center; max-width: 1600px; white-space: pre-line; }
+  #log { font-family: monospace; font-size: 18px; color: #9e9e9e; margin-top: 24px; max-width: 1600px; max-height: 460px; overflow: hidden; white-space: pre-wrap; text-align: left; }
+  #hint { position: fixed; bottom: 24px; font-size: 20px; color: #757575; }
+</style>
+<script type="text/javascript" src="$WEBAPIS/webapis/webapis.js"></script>
+<script type="text/javascript" src="starter-config.js"></script>
+</head>
+<body>
+<div id="main">
+  <h1>TizenTube</h1>
+  <div id="badge"></div>
+  <div id="status">Starting...</div>
+  <pre id="log"></pre>
+  <div id="hint">OK: Retry · Blue: Diagnostics · Green: Test direct Cobalt AppControl · Back: Exit</div>
+</div>
+<script>
+"use strict";
+var CFG = window.TIZENTUBE_STARTER_CONFIG || {
+  profile: "experimental",
+  serviceSuffix: "ExpProxyService",
+  targetAppId: "TTExpC0b01.TizenTubeExpCobalt",
+  mitmPort: 18101,
+  reversePort: 18102,
+  probePort: 18101,
+  autoLaunch: true,
+  selfCloseDelayMs: 5000,
+  timeoutMs: 30000,
+  retryStartMs: 5000,
+  cobaltDirectId: "com.samsung.tv.cobalt-app-test"
+};
+
+var pkgId = tizen.application.getCurrentApplication().appInfo.packageId;
+var SERVICE = pkgId + "." + CFG.serviceSuffix;
+var statusEl = document.getElementById("status");
+var badgeEl = document.getElementById("badge");
+var logEl = document.getElementById("log");
+badgeEl.textContent = "[" + CFG.profile + "] service=" + SERVICE + " -> target=" + CFG.targetAppId + " (ports " + CFG.mitmPort + "/" + CFG.reversePort + ")";
+
+var busy = false;
+var diagMode = false;
+var launchLog = [];
+var svc = null; // Keep Service instance referenced while page is alive (Tizen 10 GC rule, PR #775)
+var closeTimer = null;
+
+try {
+  tizen.tvinputdevice.registerKey("ColorF1Green");
+  tizen.tvinputdevice.registerKey("ColorF3Blue");
+} catch (e) {}
+
+function status(t) { statusEl.textContent = t; }
+function note(t) {
+  launchLog.push(new Date().toISOString().slice(11, 19) + " " + t);
+  if (launchLog.length > 22) launchLog.shift();
+  logEl.textContent = launchLog.join("\n");
+}
+
+function withTimeout(p, ms) {
+  return new Promise(function (resolve, reject) {
+    var timer = setTimeout(function () { reject(new Error("timeout")); }, ms);
+    p.then(function (v) { clearTimeout(timer); resolve(v); }, function (e) { clearTimeout(timer); reject(e); });
+  });
+}
+
+// Phase 5A: Dynamic TV LAN IP discovery via webapis.network and tizen.systeminfo
+function discoverTvIps() {
+  var ips = [];
+  function add(ip) {
+    if (ip && /^\d{1,3}(\.\d{1,3}){3}$/.test(ip) && ip !== "0.0.0.0" && ips.indexOf(ip) === -1) {
+      ips.push(ip);
+    }
+  }
+  try {
+    if (window.webapis && webapis.network && typeof webapis.network.getIp === "function") {
+      add(webapis.network.getIp());
+    }
+  } catch (e) {
+    note("webapis.network.getIp error: " + e.message);
+  }
+  return new Promise(function (resolve) {
+    var props = ["WIFI_NETWORK", "ETHERNET_NETWORK"];
+    var pending = props.length;
+    if (!window.tizen || !tizen.systeminfo || typeof tizen.systeminfo.getPropertyValue !== "function") {
+      return resolve(ips);
+    }
+    props.forEach(function (prop) {
+      try {
+        tizen.systeminfo.getPropertyValue(prop, function (info) {
+          if (info && info.ipAddress) add(info.ipAddress);
+          if (--pending === 0) resolve(ips);
+        }, function () {
+          if (--pending === 0) resolve(ips);
+        });
+      } catch (e) {
+        if (--pending === 0) resolve(ips);
+      }
+    });
+  });
+}
+
+function probeEndpoint(host, port, endpoint) {
+  var ep = endpoint || "/__tizentube/ping";
+  var url = "http://" + host + ":" + port + ep + "?t=" + Date.now();
+  return withTimeout(fetch(url, { cache: "no-store" }), 2000)
+    .then(function (resp) {
+      if (!resp.ok) throw new Error("HTTP " + resp.status);
+      return resp.json().catch(function () { return { ok: true }; });
+    })
+    .then(function (data) { return { ok: true, host: host, port: port, data: data }; });
+}
+
+function findReachableProxy(tvIps) {
+  // Always prioritize fresh TV LAN IP(s) first and call /__tizentube/prepare on every start
+  // so boot.html is unconditionally refreshed even if the service was already running.
+  var hosts = tvIps.slice();
+  ["127.0.0.1", "127.0.0.2"].forEach(function (ip) { if (hosts.indexOf(ip) === -1) hosts.push(ip); });
+  var i = 0;
+  function next() {
+    if (i >= hosts.length) return Promise.resolve(null);
+    var h = hosts[i++];
+    return probeEndpoint(h, CFG.probePort, "/__tizentube/prepare").then(function (prepRes) {
+      if (!prepRes.data || !prepRes.data.ok) return next();
+      var primary = prepRes.data.primaryAddress || h;
+      return probeEndpoint(primary, CFG.probePort, "/__tizentube/ping").then(function (pingRes) {
+        return { ok: true, host: primary, port: CFG.probePort, data: pingRes.data, prepare: prepRes.data };
+      }, function () {
+        return prepRes;
+      });
+    }, function () {
+      return next();
+    });
+  }
+  return next();
+}
+
+function wrtReady() {
+  return new Promise(function (resolve) {
+    if (window.__wrtDone) return resolve();
+    var timer = setTimeout(resolve, 3000);
+    window.addEventListener("wrt-ready", function () { clearTimeout(timer); resolve(); });
+  });
+}
+
+function startViaAppControl(id) {
+  return new Promise(function (resolve, reject) {
+    try {
+      tizen.application.launchAppControl(
+        new tizen.ApplicationControl("http://tizen.org/appcontrol/operation/service"),
+        id,
+        function () { resolve(); },
+        function (e) { reject(new Error(e.name + " " + e.message)); }
+      );
+    } catch (e) { reject(e); }
+  });
+}
+
+// Start service via wrt:service on Tizen 9/10; never call svc.stop() (PR #775)
+function askForService() {
+  if (!window.__wrtService) return startViaAppControl(SERVICE);
+  return withTimeout(Promise.resolve().then(function () {
+    svc = svc || new window.__wrtService(SERVICE);
+    return svc.start();
+  }), 15000);
+}
+
+function startService() {
+  return wrtReady().then(function () {
+    note(window.__wrtInfo || "wrt:service: timeout");
+    return askForService().then(function () {
+      note("service start: OK");
+    }, function (e) {
+      note("service start: " + (e && e.message || e) + " (probing anyway)");
+    });
+  });
+}
+
+function openTargetApp(probeRes) {
+  var hostInfo = probeRes.host + ":" + probeRes.port;
+  note("Proxy ready at " + hostInfo + " (pid=" + (probeRes.data && probeRes.data.pid) + ")");
+  if (diagMode || !CFG.autoLaunch) {
+    busy = false;
+    status("Proxy ready (" + hostInfo + "). Auto-launch paused (diagnostic mode).");
+    return;
+  }
+  status("Proxy ready (" + hostInfo + "). Opening TizenTube...");
+  tizen.application.launch(CFG.targetAppId, function () {
+    busy = false;
+    status("TizenTube launched.");
+    closeTimer = setTimeout(function () {
+      try { tizen.application.getCurrentApplication().exit(); } catch (e) {}
+    }, CFG.selfCloseDelayMs);
+  }, function (e) {
+    busy = false;
+    note("launch(" + CFG.targetAppId + ") failed: " + e.message);
+    status("Could not open " + CFG.targetAppId + ": " + e.message + "\nPress OK to retry.");
+  });
+}
+
+function waitForProxy(tvIps, startedAt, lastAsk) {
+  findReachableProxy(tvIps).then(function (res) {
+    if (res) return openTargetApp(res);
+    var now = Date.now(), elapsed = now - startedAt;
+    if (elapsed > CFG.timeoutMs) {
+      busy = false;
+      status("Proxy did not answer on port " + CFG.probePort + " after " + Math.round(CFG.timeoutMs / 1000) + "s.\nPress OK to retry or Blue for diagnostics.");
+      return;
+    }
+    if (now - lastAsk >= CFG.retryStartMs) {
+      lastAsk = now;
+      askForService().catch(function () {});
+    }
+    status("Waiting for TizenTube service... " + Math.round(elapsed / 1000) + "s");
+    setTimeout(function () { waitForProxy(tvIps, startedAt, lastAsk); }, 700);
+  });
+}
+
+function runDiagnostics() {
+  diagMode = true;
+  if (closeTimer) { clearTimeout(closeTimer); closeTimer = null; }
+  status("Running Web-App -> Service reachability diagnostics...");
+  discoverTvIps().then(function (tvIps) {
+    note("Discovered TV IPs: " + (tvIps.length ? tvIps.join(", ") : "(none)"));
+    var targets = ["127.0.0.1", "127.0.0.2", "127.0.0.3", "localhost", "[::1]"].concat(tvIps);
+    var chain = Promise.resolve();
+    targets.forEach(function (h) {
+      chain = chain.then(function () {
+        return probeEndpoint(h, CFG.mitmPort).then(function (r) {
+          note("PROBE MITM " + h + ":" + CFG.mitmPort + " => OK (local=" + (r.data && r.data.clientIsLocalTv) + ")");
+        }, function (e) {
+          note("PROBE MITM " + h + ":" + CFG.mitmPort + " => FAIL (" + e.message + ")");
+        });
+      });
+    });
+    chain.then(function () {
+      status("Diagnostics finished. Press OK to launch or Green to test direct Cobalt AppControl.");
+    });
+  });
+}
+
+// Phase 5B empirical test: test whether launchAppControl can pass native.userdata directly to Cobalt
+function testDirectCobaltAppControl() {
+  diagMode = true;
+  discoverTvIps().then(function (tvIps) {
+    var ip = tvIps[0] || "127.0.0.2";
+    var userdata = "--base_url=https://www.youtube.com/tv --proxy=http://" + ip + ":" + CFG.mitmPort + " --content=/home/owner/share/tizentube-exp-content --dial_name=TizenTubeExpDirect --use_eden";
+    note("Testing launchAppControl -> " + CFG.cobaltDirectId);
+    try {
+      var ctrl = new tizen.ApplicationControl(
+        "http://tizen.org/appcontrol/operation/default",
+        null,
+        null,
+        null,
+        [
+          new tizen.ApplicationControlData("http://samsung.com/tv/metadata/native.userdata", [userdata]),
+          new tizen.ApplicationControlData("native.userdata", [userdata]),
+          new tizen.ApplicationControlData("PAYLOAD", [JSON.stringify({ values: userdata })])
+        ]
+      );
+      tizen.application.launchAppControl(ctrl, CFG.cobaltDirectId, function () {
+        note("launchAppControl(" + CFG.cobaltDirectId + ") => SUCCESS callback");
+      }, function (e) {
+        note("launchAppControl(" + CFG.cobaltDirectId + ") => ERROR " + e.name + ": " + e.message);
+      });
+    } catch (e) {
+      note("launchAppControl threw: " + e.message);
+    }
+  });
+}
+
+function start() {
+  if (closeTimer) { clearTimeout(closeTimer); closeTimer = null; }
+  if (busy) return;
+  busy = true;
+  status("Discovering TV network and checking proxy...");
+  discoverTvIps().then(function (tvIps) {
+    note("TV IPs: " + (tvIps.length ? tvIps.join(", ") : "(none)"));
+    return findReachableProxy(tvIps).then(function (res) {
+      if (res) return openTargetApp(res);
+      status("Starting TizenTube service...");
+      return startService().then(function () {
+        waitForProxy(tvIps, Date.now(), Date.now());
+      });
+    });
+  });
+}
+
+document.addEventListener("keydown", function (e) {
+  if (e.keyCode === 13) { diagMode = false; start(); }
+  else if (e.keyCode === 406) { runDiagnostics(); } // Blue
+  else if (e.keyCode === 404) { testDirectCobaltAppControl(); } // Green
+  else if (e.keyCode === 10009) { tizen.application.getCurrentApplication().exit(); }
+});
+document.addEventListener("visibilitychange", function () {
+  if (!document.hidden && !diagMode) start();
+});
+
+if (window.location.search.indexOf("diag=1") !== -1) {
+  diagMode = true;
+  wrtReady().then(startService).then(runDiagnostics);
+} else {
+  start();
+}
+</script>
+<script type="module">
+try {
+  const m = await import("wrt:service");
+  window.__wrtService = m.Service || (m.default && m.default.Service) || null;
+  window.__wrtInfo = "wrt:service loaded";
+} catch (e) {
+  window.__wrtInfo = "wrt:service unavailable (" + e.message + ")";
+}
+window.__wrtDone = true;
+window.dispatchEvent(new Event("wrt-ready"));
+</script>
+</body>
+</html>
