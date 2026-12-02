@@ -6,7 +6,9 @@ const fetch = require('node-fetch');
 
 
 var isConnecting = false;
-const isTizen3 = tizen.systeminfo.getCapability('http://tizen.org/feature/platform.version').startsWith('3.0');
+const isTizen3 = (typeof tizen !== 'undefined' && tizen.systeminfo && typeof tizen.systeminfo.getCapability === 'function')
+    ? String(tizen.systeminfo.getCapability('http://tizen.org/feature/platform.version') || '').startsWith('3.0')
+    : false;
 
 function connectToDebugger(host, port, args) {
     fetch(`http://${host}:${port}`).then(_ => {

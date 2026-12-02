@@ -16,6 +16,7 @@
         "node_modules/node-fetch/",
         "node_modules/has-tostringtag/",
         "dist/",
+        "test/",
         "node_modules/@vercel",
         "node_modules/@types",
         "node_modules/@jsridgewell"
