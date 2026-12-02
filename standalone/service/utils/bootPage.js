@@ -147,7 +147,13 @@ function writeBootPage(options) {
         const tmpFile = targetFile + '.tmp';
         fs.writeFileSync(tmpFile, html, 'utf8');
         fs.renameSync(tmpFile, targetFile);
-        return { ok: true, path: targetFile };
+        const written = fs.readFileSync(targetFile, 'utf8');
+        return {
+            ok: true,
+            path: targetFile,
+            bytes: Buffer.byteLength(written, 'utf8'),
+            writtenAt: new Date().toISOString()
+        };
     } catch (err) {
         return { ok: false, error: err && err.message ? err.message : String(err) };
     }

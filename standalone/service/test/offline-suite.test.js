@@ -127,71 +127,118 @@ test('cobaltProxyServer listens fast, serves /__tizentube/ping, caches certs, an
     }
 });
 
-test('dist/index.js evaluates cleanly in Node 20 vm wrapper without CommonJS globals (Tizen 10 wrt-service simulation)', async () => {
+test('dist/index.js evaluates cleanly in Node 20 vm wrapper without CommonJS globals and handles DHCP IP change while proxy is already running', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tt-vm-test-'));
     const code = fs.readFileSync(distIndex, 'utf8');
-    // Simulate Tizen 10 wrt-service vm.runInNewContext where __dirname, __filename, module, exports are absent
-    const sandbox = {
-        require: require,
-        process: Object.assign(Object.create(process), {
-            env: Object.assign({}, process.env, {
-                TT_MITM_PORT: '28201',
-                TT_REVERSE_PORT: '28202',
-                TT_CONTENT_DIR: path.join(tmp, 'content'),
-                TT_CA_CERT_PATH: path.join(tmp, 'ca.crt'),
-                TT_CA_KEY_PATH: path.join(tmp, 'ca.key'),
-                TT_CERT_CACHE_DIR: tmp,
-                TT_FORCE_MITM_TEST: '1'
-            })
-        }),
-        console: console,
-        Buffer: Buffer,
-        setTimeout: setTimeout,
-        clearTimeout: clearTimeout,
-        setInterval: setInterval,
-        clearInterval: clearInterval,
-        URL: URL
-    };
-    sandbox.global = sandbox;
 
-    // Create minimal CA so warmup does not fail
-    const forge = require('node-forge');
-    const keys = forge.pki.rsa.generateKeyPair(2048);
-    const caCert = forge.pki.createCertificate();
-    caCert.publicKey = keys.publicKey;
-    caCert.serialNumber = '01';
-    caCert.validity.notBefore = new Date(Date.now() - 60000);
-    caCert.validity.notAfter = new Date(Date.now() + 365 * 86400 * 1000);
-    const attrs = [{ name: 'commonName', value: 'TizenTube VM CA' }];
-    caCert.setSubject(attrs);
-    caCert.setIssuer(attrs);
-    caCert.setExtensions([{ name: 'basicConstraints', cA: true, critical: true }, { name: 'subjectKeyIdentifier' }]);
-    caCert.sign(keys.privateKey, forge.md.sha256.create());
-    fs.writeFileSync(path.join(tmp, 'ca.crt'), forge.pki.certificateToPem(caCert));
-    fs.writeFileSync(path.join(tmp, 'ca.key'), forge.pki.privateKeyToPem(keys.privateKey));
-
-    assert.doesNotThrow(() => {
-        vm.runInNewContext(code, sandbox, { filename: 'service/dist/index.js' });
+    // Mock os.networkInterfaces to simulate a real DHCP IP change while proxy is ALREADY running!
+    let simulatedIp = '192.0.2.10';
+    const origNetIf = os.networkInterfaces;
+    os.networkInterfaces = () => ({
+        lo: [
+            { address: '127.0.0.1', family: 'IPv4', internal: true },
+            { address: '::1', family: 'IPv6', internal: true }
+        ],
+        wlan0: [
+            { address: simulatedIp, family: 'IPv4', internal: false }
+        ]
     });
 
-    await new Promise(r => setTimeout(r, 400));
-    const revPing = await httpGet('127.0.0.1', 28202, '/__tizentube/ping');
-    assert.strictEqual(revPing.status, 200);
-    const revJson = JSON.parse(revPing.body);
-    assert.strictEqual(revJson.ok, true);
-    assert.strictEqual(revJson.reversePort, 28202);
+    try {
+        // Simulate Tizen 10 wrt-service vm.runInNewContext where __dirname, __filename, module, exports, tizen are absent
+        const sandbox = {
+            require: require,
+            process: Object.assign(Object.create(process), {
+                env: Object.assign({}, process.env, {
+                    TT_MITM_PORT: '28201',
+                    TT_REVERSE_PORT: '28202',
+                    TT_CONTENT_DIR: path.join(tmp, 'content'),
+                    TT_CA_CERT_PATH: path.join(tmp, 'ca.crt'),
+                    TT_CA_KEY_PATH: path.join(tmp, 'ca.key'),
+                    TT_CERT_CACHE_DIR: tmp,
+                    TT_FORCE_MITM_TEST: '1'
+                })
+            }),
+            console: console,
+            Buffer: Buffer,
+            setTimeout: setTimeout,
+            clearTimeout: clearTimeout,
+            setInterval: setInterval,
+            clearInterval: clearInterval,
+            URL: URL
+        };
+        sandbox.global = sandbox;
 
-    const mitmPing = await httpGet('127.0.0.1', 28201, '/__tizentube/ping');
-    assert.strictEqual(mitmPing.status, 200);
-    const mitmJson = JSON.parse(mitmPing.body);
-    assert.strictEqual(mitmJson.ok, true);
-    assert.strictEqual(mitmJson.mitmPort, 28201);
+        // Create minimal CA so warmup does not fail
+        const forge = require('node-forge');
+        const keys = forge.pki.rsa.generateKeyPair(2048);
+        const caCert = forge.pki.createCertificate();
+        caCert.publicKey = keys.publicKey;
+        caCert.serialNumber = '01';
+        caCert.validity.notBefore = new Date(Date.now() - 60000);
+        caCert.validity.notAfter = new Date(Date.now() + 365 * 86400 * 1000);
+        const attrs = [{ name: 'commonName', value: 'TizenTube VM CA' }];
+        caCert.setSubject(attrs);
+        caCert.setIssuer(attrs);
+        caCert.setExtensions([{ name: 'basicConstraints', cA: true, critical: true }, { name: 'subjectKeyIdentifier' }]);
+        caCert.sign(keys.privateKey, forge.md.sha256.create());
+        fs.writeFileSync(path.join(tmp, 'ca.crt'), forge.pki.certificateToPem(caCert));
+        fs.writeFileSync(path.join(tmp, 'ca.key'), forge.pki.privateKeyToPem(keys.privateKey));
 
-    // Check boot.html was dynamically written to contentDir/web/tizentube/boot.html
-    const bootFile = path.join(tmp, 'content', 'web', 'tizentube', 'boot.html');
-    assert.ok(fs.existsSync(bootFile), 'boot.html should be written dynamically on startup');
+        assert.doesNotThrow(() => {
+            vm.runInNewContext(code, sandbox, { filename: 'service/dist/index.js' });
+        });
 
-    fs.rmSync(tmp, { recursive: true, force: true });
-    // Force exit after test completes since vm sandbox started servers
-    setTimeout(() => process.exit(0), 50).unref();
+        await new Promise(r => setTimeout(r, 400));
+
+        // 1. Initial boot.html has initial simulated TV IP 192.0.2.10
+        const bootFile = path.join(tmp, 'content', 'web', 'tizentube', 'boot.html');
+        assert.ok(fs.existsSync(bootFile), 'boot.html should be written dynamically on startup');
+        const bootInitial = fs.readFileSync(bootFile, 'utf8');
+        assert.match(bootInitial, /http:\/\/192\.0\.2\.10:28202/);
+
+        // 2. Simulate DHCP lease change while the proxy is ALREADY RUNNING (no restart, well within cache window!)
+        simulatedIp = '192.0.2.20';
+
+        // 3. Starter calls /__tizentube/prepare on the already-running proxy
+        const prep1 = await httpGet('127.0.0.1', 28202, '/__tizentube/prepare');
+        assert.strictEqual(prep1.status, 200);
+        const prepData1 = JSON.parse(prep1.body);
+        assert.strictEqual(prepData1.ok, true);
+        assert.strictEqual(prepData1.ready, true);
+        assert.strictEqual(prepData1.primaryAddress, '192.0.2.20');
+        assert.strictEqual(prepData1.ipChanged, true);
+        assert.strictEqual(prepData1.prepareCount, 1);
+        assert.strictEqual(prepData1.addressChanges, 1);
+
+        // 4. Verify boot.html was atomically rewritten with the NEW IP and NO stale old IP!
+        const bootUpdated = fs.readFileSync(bootFile, 'utf8');
+        assert.match(bootUpdated, /http:\/\/192\.0\.2\.20:28202/);
+        assert.doesNotMatch(bootUpdated, /192\.0\.2\.10/, 'stale IP must not remain in boot.html after prepare');
+
+        // 5. Verify /__tizentube/ping reflects the updated IP immediately
+        const revPing = await httpGet('127.0.0.1', 28202, '/__tizentube/ping');
+        assert.strictEqual(revPing.status, 200);
+        const revJson = JSON.parse(revPing.body);
+        assert.strictEqual(revJson.ok, true);
+        assert.strictEqual(revJson.primaryAddress, '192.0.2.20');
+        assert.strictEqual(revJson.prepareCount, 1);
+
+        // 6. Calling /__tizentube/prepare again on same IP keeps ipChanged=false and increments prepareCount
+        const prep2 = await httpGet('127.0.0.1', 28202, '/__tizentube/prepare');
+        const prepData2 = JSON.parse(prep2.body);
+        assert.strictEqual(prepData2.ok, true);
+        assert.strictEqual(prepData2.ipChanged, false);
+        assert.strictEqual(prepData2.prepareCount, 2);
+
+        const mitmPing = await httpGet('127.0.0.1', 28201, '/__tizentube/ping');
+        assert.strictEqual(mitmPing.status, 200);
+        const mitmJson = JSON.parse(mitmPing.body);
+        assert.strictEqual(mitmJson.ok, true);
+        assert.strictEqual(mitmJson.mitmPort, 28201);
+    } finally {
+        os.networkInterfaces = origNetIf;
+        fs.rmSync(tmp, { recursive: true, force: true });
+        setTimeout(() => process.exit(0), 50).unref();
+    }
 });

@@ -31,6 +31,7 @@ var CFG = window.TIZENTUBE_STARTER_CONFIG || {
   serviceSuffix: "ProxyService",
   targetAppId: "xvvl3S1TT1.TizenTubeStandalone",
   probePort: 8100,
+  networkWaitMs: 15000,
   selfCloseDelayMs: 5000,
   timeoutMs: 30000,
   retryStartMs: 5000
@@ -52,12 +53,17 @@ function withTimeout(p, ms) {
   });
 }
 
+function isUsableLanIp(ip) {
+  if (!ip || !/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) return false;
+  if (ip === "0.0.0.0" || ip.indexOf("127.") === 0 || ip.indexOf("169.254.") === 0) return false;
+  return true;
+}
+
+// Fresh network interface discovery (no cached IP across launches or standby)
 function discoverTvIps() {
   var ips = [];
   function add(ip) {
-    if (ip && /^\d{1,3}(\.\d{1,3}){3}$/.test(ip) && ip !== "0.0.0.0" && ips.indexOf(ip) === -1) {
-      ips.push(ip);
-    }
+    if (isUsableLanIp(ip) && ips.indexOf(ip) === -1) ips.push(ip);
   }
   try {
     if (window.webapis && webapis.network && typeof webapis.network.getIp === "function") {
@@ -85,19 +91,76 @@ function discoverTvIps() {
   });
 }
 
-function probeHost(host, port) {
-  var url = "http://" + host + ":" + port + "/__tizentube/ping?t=" + Date.now();
-  return withTimeout(fetch(url, { cache: "no-store" }), 1500)
-    .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return host; });
+// Wait cleanly for a valid TV LAN IP after cold boot or standby
+function waitForLanIp(timeoutMs) {
+  var startedAt = Date.now();
+  return new Promise(function (resolve) {
+    function attempt() {
+      discoverTvIps().then(function (ips) {
+        if (ips.length > 0) return resolve(ips);
+        var elapsed = Date.now() - startedAt;
+        if (elapsed >= timeoutMs) return resolve([]);
+        status("Waiting for TV network… " + Math.round(elapsed / 1000) + " s");
+        setTimeout(attempt, 600);
+      });
+    }
+    attempt();
+  });
 }
 
-function findReachableProxy(tvIps) {
-  var hosts = ["127.0.0.1", "127.0.0.2"].concat(tvIps);
+function fetchJson(url, ms) {
+  return withTimeout(fetch(url, { cache: "no-store" }), ms || 2000)
+    .then(function (r) {
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return r.json();
+    });
+}
+
+function candidateHosts(tvIps) {
+  // Always prioritize fresh live LAN IP(s) first, then loopback
+  var hosts = tvIps.slice();
+  ["127.0.0.1", "127.0.0.2"].forEach(function (h) {
+    if (hosts.indexOf(h) === -1) hosts.push(h);
+  });
+  return hosts;
+}
+
+// Calls /__tizentube/prepare on the first reachable host.
+// Even when the proxy was ALREADY running, this forces a fresh os.networkInterfaces() read
+// and atomic boot.html rewrite with the current live TV IP.
+function prepareOnReachableProxy(tvIps) {
+  var hosts = candidateHosts(tvIps);
   var i = 0;
   function next() {
     if (i >= hosts.length) return Promise.resolve(null);
     var h = hosts[i++];
-    return probeHost(h, CFG.probePort).then(function (okHost) { return okHost; }, next);
+    var url = "http://" + h + ":" + CFG.probePort + "/__tizentube/prepare?t=" + Date.now();
+    return fetchJson(url, 2500).then(function (data) {
+      if (data && data.ok && data.ready) {
+        return { viaHost: h, data: data };
+      }
+      return next();
+    }, next);
+  }
+  return next();
+}
+
+// Health-check verification on the freshly prepared primaryAddress before launching Cobalt
+function verifyPrimaryHealth(prepareRes) {
+  var primary = (prepareRes && prepareRes.data && prepareRes.data.primaryAddress) || prepareRes.viaHost;
+  var verifyHosts = [primary];
+  if (prepareRes.viaHost && verifyHosts.indexOf(prepareRes.viaHost) === -1) {
+    verifyHosts.push(prepareRes.viaHost);
+  }
+  var idx = 0;
+  function next() {
+    if (idx >= verifyHosts.length) return Promise.reject(new Error("Health-check failed on " + primary));
+    var h = verifyHosts[idx++];
+    return fetchJson("http://" + h + ":" + CFG.probePort + "/__tizentube/ping?t=" + Date.now(), 2000)
+      .then(function (ping) {
+        if (ping && ping.ok) return { host: h, ping: ping, prepare: prepareRes.data };
+        return next();
+      }, next);
   }
   return next();
 }
@@ -132,7 +195,7 @@ function askForService() {
   }), 15000);
 }
 
-function openTizenTube() {
+function launchCobalt() {
   status("Opening TizenTube…");
   tizen.application.launch(CFG.targetAppId, function () {
     busy = false;
@@ -145,21 +208,35 @@ function openTizenTube() {
   });
 }
 
-function waitForProxy(tvIps, startedAt, lastAsk) {
-  findReachableProxy(tvIps).then(function (h) {
-    if (h) return openTizenTube();
-    var now = Date.now(), elapsed = now - startedAt;
-    if (elapsed > CFG.timeoutMs) {
-      busy = false;
-      status("TizenTube service did not answer.\nPress OK to retry or Back to exit.");
-      return;
-    }
-    if (now - lastAsk >= CFG.retryStartMs) {
-      lastAsk = now;
-      askForService().catch(function () {});
-    }
-    status("Starting TizenTube service… " + Math.round(elapsed / 1000) + " s");
-    setTimeout(function () { waitForProxy(tvIps, startedAt, lastAsk); }, 600);
+function prepareVerifyAndLaunch(prepareRes) {
+  status("Verifying TizenTube proxy…");
+  return verifyPrimaryHealth(prepareRes).then(function () {
+    launchCobalt();
+  }, function (err) {
+    busy = false;
+    status("Proxy health-check failed (" + (err && err.message || err) + ").\nPress OK to retry.");
+  });
+}
+
+function waitForPreparedProxy(tvIps, startedAt, lastAsk) {
+  // Re-check fresh TV IP on each retry if initially empty
+  var ipStep = tvIps.length > 0 ? Promise.resolve(tvIps) : discoverTvIps();
+  ipStep.then(function (currentIps) {
+    return prepareOnReachableProxy(currentIps).then(function (prep) {
+      if (prep) return prepareVerifyAndLaunch(prep);
+      var now = Date.now(), elapsed = now - startedAt;
+      if (elapsed > CFG.timeoutMs) {
+        busy = false;
+        status("TizenTube service did not answer.\nPress OK to retry or Back to exit.");
+        return;
+      }
+      if (now - lastAsk >= CFG.retryStartMs) {
+        lastAsk = now;
+        askForService().catch(function () {});
+      }
+      status("Starting TizenTube service… " + Math.round(elapsed / 1000) + " s");
+      setTimeout(function () { waitForPreparedProxy(currentIps, startedAt, lastAsk); }, 600);
+    });
   });
 }
 
@@ -167,13 +244,17 @@ function start() {
   if (closeTimer) { clearTimeout(closeTimer); closeTimer = null; }
   if (busy) return;
   busy = true;
-  status("Starting…");
-  discoverTvIps().then(function (tvIps) {
-    return findReachableProxy(tvIps).then(function (h) {
-      if (h) return openTizenTube();
+  status("Checking TV network…");
+  waitForLanIp(CFG.networkWaitMs || 15000).then(function (tvIps) {
+    status("Updating TizenTube proxy…");
+    // Step 1: Always run /__tizentube/prepare if proxy is already running (guarantees fresh IP + boot.html)
+    return prepareOnReachableProxy(tvIps).then(function (prep) {
+      if (prep) return prepareVerifyAndLaunch(prep);
+      // Step 2: Proxy not running -> start via wrt:service, then prepare + health-check + launch
+      status("Starting TizenTube service…");
       return wrtReady().then(function () {
         askForService().catch(function () {});
-        waitForProxy(tvIps, Date.now(), Date.now());
+        waitForPreparedProxy(tvIps, Date.now(), Date.now());
       });
     });
   });

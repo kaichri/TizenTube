@@ -28,6 +28,10 @@ const startedAt = Date.now();
 const serviceStats = {
     bootPageWrites: 0,
     lastBootWrite: null,
+    lastBootBytes: 0,
+    lastKnownLanIps: [],
+    prepareCount: 0,
+    lastPrepareAt: null,
     addressChanges: 0,
     reverseRequests: 0,
     blockedClients: 0,
@@ -90,17 +94,52 @@ function isAllowedBypassHost(hostname) {
 function resolveRequestHost(req) {
     const rawHost = (req.headers && req.headers.host) ? String(req.headers.host).trim() : '';
     const hostname = rawHost.replace(/:\d+$/, '');
-    const lanIps = netAddr.getLanIpv4Addresses(false);
+    let lanIps = netAddr.getLanIpv4Addresses(false);
+    if (hostname && hostname !== 'localhost' && !netAddr.isLoopbackIp(hostname) && lanIps.indexOf(hostname) === -1) {
+        // Re-read interfaces once in case DHCP just changed the TV address
+        lanIps = netAddr.getLanIpv4Addresses(true);
+    }
     if (hostname && (hostname === 'localhost' || netAddr.isLoopbackIp(hostname) || lanIps.indexOf(hostname) !== -1)) {
         return {
             host: hostname,
             hostPort: rawHost.indexOf(':') !== -1 ? rawHost : (hostname + ':' + PORT)
         };
     }
-    const primary = netAddr.getPrimaryServiceAddress(false);
+    const primary = netAddr.getPrimaryServiceAddress(true);
     return {
         host: primary,
         hostPort: primary + ':' + PORT
+    };
+}
+
+function refreshBootPage(forceFresh) {
+    if (forceFresh) {
+        netAddr.invalidateCache();
+    }
+    const freshLanIps = netAddr.getLanIpv4Addresses(true);
+    const prevKey = serviceStats.lastKnownLanIps.join(',');
+    const newKey = freshLanIps.join(',');
+    let ipChanged = false;
+    if (prevKey && newKey && prevKey !== newKey) {
+        serviceStats.addressChanges += 1;
+        ipChanged = true;
+    }
+    serviceStats.lastKnownLanIps = freshLanIps.slice();
+    const res = bootPage.writeBootPage({ lanIps: freshLanIps, port: PORT });
+    if (res.ok) {
+        serviceStats.bootPageWrites += 1;
+        serviceStats.lastBootWrite = res.writtenAt || new Date().toISOString();
+        serviceStats.lastBootBytes = res.bytes || 0;
+    }
+    return {
+        ok: res.ok,
+        error: res.error || null,
+        ipChanged: ipChanged,
+        lanIps: freshLanIps,
+        primaryAddress: freshLanIps.length > 0 ? freshLanIps[0] : '127.0.0.1',
+        bootPagePath: res.path || bootPage.getBootFilePath(),
+        bootPageWrittenAt: serviceStats.lastBootWrite,
+        bootPageBytes: serviceStats.lastBootBytes
     };
 }
 
@@ -126,20 +165,66 @@ app.get('/__tizentube/ping', (req, res) => {
         ok: true,
         service: 'tizentube-reverse-proxy',
         profile: runtimeConfig.profile,
+        releaseTag: runtimeConfig.releaseTag || '2.1.1',
         pid: process.pid,
         node: process.version,
         reversePort: PORT,
         mitmPort: runtimeConfig.mitmPort,
-        lanIps: netAddr.getLanIpv4Addresses(false),
+        lanIps: netAddr.getLanIpv4Addresses(true),
         primaryAddress: netAddr.getPrimaryServiceAddress(false),
         clientIp: netAddr.normalizeIp(remoteAddr),
         clientIsLocalTv: netAddr.isLocalClient(remoteAddr),
         uptimeMs: Date.now() - startedAt,
         bootPageWrites: serviceStats.bootPageWrites,
+        lastBootWrite: serviceStats.lastBootWrite,
+        prepareCount: serviceStats.prepareCount,
         addressChanges: serviceStats.addressChanges,
         reverseRequests: serviceStats.reverseRequests
     });
 });
+
+// Called by Starter on EVERY launch (even when proxy is already running) to guarantee:
+// 1) fresh os.networkInterfaces() read (zero stale cache),
+// 2) unconditional atomic rewrite of boot.html with current live TV LAN IP,
+// 3) strict TV-only client lockdown (external LAN clients receive 403).
+function handlePrepare(req, res) {
+    const remoteAddr = req.socket && req.socket.remoteAddress;
+    if (runtimeConfig.strictClientLockdown && !netAddr.isLocalClient(remoteAddr)) {
+        serviceStats.blockedClients += 1;
+        return res.status(403).json({ ok: false, error: 'Prepare restricted to local TV only' });
+    }
+    const result = refreshBootPage(true);
+    serviceStats.prepareCount += 1;
+    serviceStats.lastPrepareAt = new Date().toISOString();
+    res.setHeader('Cache-Control', 'no-store');
+    if (!result.ok) {
+        return res.status(500).json({
+            ok: false,
+            error: result.error || 'Failed to update boot.html',
+            lanIps: result.lanIps,
+            primaryAddress: result.primaryAddress
+        });
+    }
+    return res.json({
+        ok: true,
+        ready: true,
+        releaseTag: runtimeConfig.releaseTag || '2.1.1',
+        pid: process.pid,
+        reversePort: PORT,
+        mitmPort: runtimeConfig.mitmPort,
+        lanIps: result.lanIps,
+        primaryAddress: result.primaryAddress,
+        ipChanged: result.ipChanged,
+        bootPagePath: result.bootPagePath,
+        bootPageWrittenAt: result.bootPageWrittenAt,
+        bootPageBytes: result.bootPageBytes,
+        prepareCount: serviceStats.prepareCount,
+        bootPageWrites: serviceStats.bootPageWrites,
+        addressChanges: serviceStats.addressChanges
+    });
+}
+app.get('/__tizentube/prepare', handlePrepare);
+app.post('/__tizentube/prepare', handlePrepare);
 
 app.get('/__tizentube/diag', (req, res) => {
     const remoteAddr = req.socket && req.socket.remoteAddress;
@@ -412,23 +497,13 @@ reverseServer.on('error', (err) => {
     console.error('Reverse proxy server error:', err && err.code ? err.code : err);
 });
 
-function refreshBootPage() {
-    const res = bootPage.writeBootPage();
-    if (res.ok) {
-        serviceStats.bootPageWrites += 1;
-        serviceStats.lastBootWrite = new Date().toISOString();
-    }
-}
-
 if (cobaltSetup()) {
-    refreshBootPage();
-    netAddr.watchAddressChanges(() => {
-        serviceStats.addressChanges += 1;
-        refreshBootPage();
-    }, 10000);
+    // Initial boot.html write on service startup; subsequent refreshes happen on every app launch via /__tizentube/prepare
+    // (no permanent background polling during playback required).
+    refreshBootPage(true);
     startMitmServer();
 } else if (process.env.TT_FORCE_MITM_TEST === '1') {
-    refreshBootPage();
+    refreshBootPage(true);
     startMitmServer();
 } else {
     // Start the DIAL server for non-Cobalt Tizen builds
@@ -439,10 +514,10 @@ if (cobaltSetup()) {
 // To avoid issues on newer versions of Tizen.
 module.exports = {
     onStart: () => {
-        refreshBootPage();
+        refreshBootPage(true);
     },
     onRequest: () => {
-        refreshBootPage();
+        refreshBootPage(true);
     },
     onStop: () => {}
 };

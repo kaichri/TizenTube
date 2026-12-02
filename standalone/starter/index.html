@@ -107,9 +107,10 @@ function discoverTvIps() {
   });
 }
 
-function probeEndpoint(host, port) {
-  var url = "http://" + host + ":" + port + "/__tizentube/ping?t=" + Date.now();
-  return withTimeout(fetch(url, { cache: "no-store" }), 1500)
+function probeEndpoint(host, port, endpoint) {
+  var ep = endpoint || "/__tizentube/ping";
+  var url = "http://" + host + ":" + port + ep + "?t=" + Date.now();
+  return withTimeout(fetch(url, { cache: "no-store" }), 2000)
     .then(function (resp) {
       if (!resp.ok) throw new Error("HTTP " + resp.status);
       return resp.json().catch(function () { return { ok: true }; });
@@ -118,14 +119,22 @@ function probeEndpoint(host, port) {
 }
 
 function findReachableProxy(tvIps) {
-  var hosts = ["127.0.0.1", "127.0.0.2"];
-  tvIps.forEach(function (ip) { if (hosts.indexOf(ip) === -1) hosts.push(ip); });
+  // Always prioritize fresh TV LAN IP(s) first and call /__tizentube/prepare on every start
+  // so boot.html is unconditionally refreshed even if the service was already running.
+  var hosts = tvIps.slice();
+  ["127.0.0.1", "127.0.0.2"].forEach(function (ip) { if (hosts.indexOf(ip) === -1) hosts.push(ip); });
   var i = 0;
   function next() {
     if (i >= hosts.length) return Promise.resolve(null);
     var h = hosts[i++];
-    return probeEndpoint(h, CFG.probePort).then(function (res) {
-      return res;
+    return probeEndpoint(h, CFG.probePort, "/__tizentube/prepare").then(function (prepRes) {
+      if (!prepRes.data || !prepRes.data.ok) return next();
+      var primary = prepRes.data.primaryAddress || h;
+      return probeEndpoint(primary, CFG.probePort, "/__tizentube/ping").then(function (pingRes) {
+        return { ok: true, host: primary, port: CFG.probePort, data: pingRes.data, prepare: prepRes.data };
+      }, function () {
+        return prepRes;
+      });
     }, function () {
       return next();
     });

@@ -68,6 +68,11 @@ function readInterfacesSnapshot() {
     };
 }
 
+function invalidateCache() {
+    cachedAt = 0;
+    cachedSnapshot = null;
+}
+
 function getSnapshot(force) {
     const now = Date.now();
     if (!force && cachedSnapshot && (now - cachedAt) < FRESH_FOR_MS) {
@@ -140,6 +145,7 @@ function watchAddressChanges(onChange, intervalMs) {
 
 module.exports = {
     normalizeIp: normalizeIp,
+    invalidateCache: invalidateCache,
     getSnapshot: getSnapshot,
     getLanIpv4Addresses: getLanIpv4Addresses,
     getPrimaryServiceAddress: getPrimaryServiceAddress,
