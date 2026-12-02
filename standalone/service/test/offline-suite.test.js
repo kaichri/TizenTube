@@ -35,6 +35,33 @@ test('dist/index.js exists and starts with CommonJS compatibility banner', () =>
     assert.match(head, /typeof exports === 'undefined'/);
 });
 
+test('reverseRewrites never double-prefixes serverAbrStreamingUrl or googlevideo URLs and rewrites attestation', () => {
+    const rev = require(path.join(serviceRoot, 'utils', 'reverseRewrites.js'));
+    const playerJson = JSON.stringify({
+        streamingData: {
+            serverAbrStreamingUrl: 'https://rr1---sn-abc.googlevideo.com/videoplayback?id=1',
+            formats: [
+                { url: 'https://rr2---sn-xyz.googlevideo.com/videoplayback?id=2' },
+                { url: 'https://redirector.googlevideo.com/videoplayback?id=3' }
+            ]
+        },
+        attestation: 'https://jnn-pa.googleapis.com/$rpc/test and https://www.google.com/js/th/abc.js'
+    });
+    const out = rev.rewriteReverseProxyText(playerJson, '/youtubei/v1/player', 'http://192.0.2.10:8100', '192.0.2.10');
+    assert.ok(!out.includes('/cors-bypass/http://192.0.2.10:8100/cors-bypass/'), 'Must NEVER double-prefix /cors-bypass/!');
+    assert.ok(out.includes('"serverAbrStreamingUrl":"http://192.0.2.10:8100/cors-bypass/https://rr1---sn-abc.googlevideo.com/videoplayback?id=1"'));
+    assert.ok(out.includes('http://192.0.2.10:8100/cors-bypass/https://rr2---sn-xyz.googlevideo.com/videoplayback?id=2'));
+    assert.ok(out.includes('http://192.0.2.10:8100/cors-bypass/https://redirector.googlevideo.com/videoplayback?id=3'));
+    assert.ok(out.includes('http://192.0.2.10:8100/cors-bypass/https://jnn-pa.googleapis.com/$rpc/test'));
+    assert.ok(out.includes('http://192.0.2.10:8100/cors-bypass/https://www.google.com/js/th/abc.js'));
+
+    const tvHtml = '<html><body><script>{"INNERTUBE_CONTEXT_CLIENT_NAME":85}</script></body></html>';
+    const outHtml = rev.rewriteReverseProxyText(tvHtml, '/tv?env_hideWatermark=true', 'http://192.0.2.10:8100', '192.0.2.10');
+    assert.ok(outHtml.includes('"INNERTUBE_HOST_OVERRIDE":"http://192.0.2.10:8100"'));
+    assert.ok(outHtml.includes('userScript.js?ver=') && outHtml.indexOf('userScript.js') < outHtml.indexOf('</body>'));
+    assert.strictEqual(rev.upgradeGoogleScheme('http://rr1.googlevideo.com/test'), 'https://rr1.googlevideo.com/test');
+});
+
 test('bootPage generates valid Cobalt CSP and candidate origins dynamically', () => {
     const bootPage = require(path.join(serviceRoot, 'utils', 'bootPage.js'));
     const html = bootPage.buildBootHtml({ port: 18102, lanIps: ['192.0.2.10', '192.0.2.20'] });

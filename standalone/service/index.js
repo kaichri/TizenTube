@@ -14,6 +14,7 @@ const injector = require('./utils/injector.js');
 const runtimeConfig = require('./utils/runtimeConfig.js');
 const netAddr = require('./utils/networkAddress.js');
 const bootPage = require('./utils/bootPage.js');
+const reverseRewrites = require('./utils/reverseRewrites.js');
 
 try {
     if (typeof dns.setDefaultResultOrder === 'function') {
@@ -293,10 +294,18 @@ app.all('*', (req, res) => {
     const activeOrigin = `http://${active.hostPort}`;
     const activeHostOnly = active.host;
 
+    // Suppress YouTube non-official-origin watermark on /tv
+    if (!isCorsBypass && req.path === '/tv' && req.url.indexOf('env_hideWatermark=') === -1) {
+        const sep = req.url.indexOf('?') === -1 ? '?' : '&';
+        return res.redirect(302, req.url + sep + 'env_hideWatermark=true');
+    }
+
     let targetUrl;
     if (isCorsBypass) {
         const rawTarget = req.url.substring('/cors-bypass/'.length);
-        targetUrl = rawTarget.indexOf('http') === 0 ? rawTarget : `https://${rawTarget}`;
+        targetUrl = reverseRewrites.upgradeGoogleScheme(
+            rawTarget.indexOf('http') === 0 ? rawTarget : `https://${rawTarget}`
+        );
         try {
             const parsedBypass = URL.parse(targetUrl);
             if (!isAllowedBypassHost(parsedBypass.hostname)) {
@@ -403,78 +412,22 @@ app.all('*', (req, res) => {
                 contentType.indexOf('text/css') !== -1) {
 
                 return response.text().then((text) => {
-                    if (req.url.indexOf('/tv') === 0 && req.url.indexOf('/tv_config') === -1) {
-                        text = text.replace(
-                            /<meta\b[^>]*http-equiv\s*=\s*["']Content-Security-Policy(?:-Report-Only)?["'][^>]*>/gi,
-                            ''
-                        );
-                        const injectTag = `<script src="https://cdn.jsdelivr.net/npm/@foxreis/tizentube/dist/userScript.js?ver=${Date.now()}"></script>`;
-                        // Cobalt drops scripts appended past </html>; always inject inside <body>
-                        text = text.indexOf('</body>') !== -1
-                            ? text.replace('</body>', injectTag + '</body>')
-                            : (text + injectTag);
-                    }
-
-                    const proxyPrefix = `${activeOrigin}/cors-bypass/`;
-                    const escapedPrefix = proxyPrefix.replace(/\//g, '\\/');
-
-                    // SABR streaming URL rewrite for Cobalt 25 playback
-                    text = text.replace(
-                        /"serverAbrStreamingUrl":"(https:\\?\/\\?\/[^"]+)"/g,
-                        (m, rawUrl) => {
-                            const isEsc = rawUrl.indexOf('\\/') !== -1;
-                            return `"serverAbrStreamingUrl":"${isEsc ? escapedPrefix : proxyPrefix}${rawUrl}"`;
-                        }
+                    const rewritten = reverseRewrites.rewriteReverseProxyText(
+                        text,
+                        req.url,
+                        activeOrigin,
+                        activeHostOnly
                     );
-
-                    text = text.replace(/https:\/\/([a-zA-Z0-9-.]+)\.googlevideo\.com/g, `${proxyPrefix}https://$1.googlevideo.com`);
-                    text = text.replace(/https:\\\/\\\/([a-zA-Z0-9-.]+)\.googlevideo\.com/g, `${escapedPrefix}https:\\/\\/$1.googlevideo.com`);
-                    text = text.replace(/"\/\/([a-zA-Z0-9-.]+)\.googlevideo\.com/g, `"${proxyPrefix}https://$1.googlevideo.com`);
-
-                    text = text.replace(/https:\/\/(www|fonts)\.gstatic\.com/g, `${proxyPrefix}https://$1.gstatic.com`);
-                    text = text.replace(/http:\/\/(www|fonts)\.gstatic\.com/g, `${proxyPrefix}https://$1.gstatic.com`);
-                    text = text.replace(/"\/\/(www|fonts)\.gstatic\.com/g, `"${proxyPrefix}https://$1.gstatic.com`);
-                    text = text.replace(/\(\/\/(www|fonts)\.gstatic\.com/g, `(${proxyPrefix}https://$1.gstatic.com`);
-
-                    text = text.replace(/https:\/\/yt3\.ggpht\.com/g, `${proxyPrefix}https://yt3.ggpht.com`);
-
-                    text = text.replace(/https:\/\/clients1\.google\.com/g, `${proxyPrefix}https://clients1.google.com`);
-                    text = text.replace(/http:\/\/clients1\.google\.com/g, `${proxyPrefix}https://clients1.google.com`);
-                    text = text.replace(/"\/\/clients1\.google\.com/g, `"${proxyPrefix}https://clients1.google.com`);
-
-                    text = text.replace(
-                        'Set(["www.youtube.com","accounts.google.com"]);',
-                        `Set(["www.youtube.com", "accounts.google.com", "localhost", "${activeHostOnly}"]);`
-                    );
-                    text = text.replace(
-                        /:document\.location\.toString\(\)/g,
-                        `:document.location.toString().replace("${activeOrigin}", "https://www.youtube.com")`
-                    );
-                    text = text.replace(
-                        /euri:[^,]+,/g,
-                        `euri:document.location.toString().replace("${activeOrigin}", "https://www.youtube.com"),`
-                    );
-                    text = text.replace(/https:\/\/s\.youtube\.com/g, `${proxyPrefix}https://s.youtube.com`);
-                    text = text.replace(/redirector\.googlevideo\.com/g, `${proxyPrefix}https://redirector.googlevideo.com`);
-                    text = text.replace(/this\.scheme="https"/, 'this.scheme="http"');
-                    text = text.replace(/https:\/\/jnn-pa\.googleapis\.com/g, `${proxyPrefix}https://jnn-pa.googleapis.com`);
-                    text = text.replace(/https:\\\/\\\/jnn-pa\.googleapis\.com/g, `${escapedPrefix}https:\\/\\/jnn-pa.googleapis.com`);
-                    text = text.replace(/https:\/\/yt3\.googleusercontent\.com/g, `${proxyPrefix}https://yt3.googleusercontent.com`);
-                    text = text.replace(/"\/\/yt3\.googleusercontent\.com/g, `"${proxyPrefix}https://yt3.googleusercontent.com`);
-
-                    text = text.replace(
-                        /=window\.location\.href;/,
-                        `=window.location.href.replace("${activeOrigin}", "https://www.youtube.com");`
-                    );
-                    text = text.replace(
-                        /=document\.location\.href/,
-                        `=document.location.href.replace("${activeOrigin}", "https://www.youtube.com")`
-                    );
-
-                    res.send(text);
+                    res.send(rewritten);
                 });
             } else {
                 if (response.body) {
+                    res.on('close', () => {
+                        if (typeof response.body.destroy === 'function') response.body.destroy();
+                    });
+                    response.body.on('error', () => {
+                        if (!res.writableEnded) res.destroy();
+                    });
                     response.body.pipe(res);
                 } else {
                     res.end();
