@@ -155,6 +155,8 @@ This fork intentionally keeps the regular native YouTube Cobalt slot:
 
 ## Build, Signing, and Installation Guide
 
+For the Samsung Odyssey OLED G8 (G80SD), see the [G8 deployment and verification guide](docs/G8-Deployment.md).
+
 ### Prerequisites
 
 - **Node.js 18+ / 20+** and **npm**
